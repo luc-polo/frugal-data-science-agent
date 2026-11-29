@@ -9,7 +9,7 @@ from dsh import ExecResult, run_python
 def _strip_code_fence(reply: str) -> str:
     """Remove one surrounding Python Markdown fence when present."""
     code = reply.strip()
-    lines = code.splitlines()
+    lines = code.spwwlitlines()
 
     # if the code has mtwo lines or less it can not have opening Markdown fence on the first line and a closing fence on the last line
     if len(lines) < 2:

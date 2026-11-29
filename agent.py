@@ -129,13 +129,22 @@ class Agent:
                     pending[future] = index
                     # future holds a Python Future object. It’s a handle for one submitted job. The job’s numeric answer is available later through future.result().
 
+            logs_by_index = dict(zip(task_indices, self.last_batch_log))
+
             # Wait for the jobs within the time left in this solve() call.
             finished, _ = wait(pending, timeout=max(0.0, clock.left()))
             for future in finished:
+                index = pending[future]
+                record = logs_by_index.get(index)
                 try:
-                    answers[pending[future]]["answer"] = future.result()
-                except Exception:
-                    continue
+                    answer = future.result()
+                except Exception as error:
+                    if record is not None:
+                        record["error"] = f"{type(error).__name__}: {error}"
+                else:
+                    answers[index]["answer"] = answer
+                    if record is not None:
+                        record["result"] = answer
         finally:
             workers.shutdown(wait=False, cancel_futures=True)
 
