@@ -9,3 +9,7 @@
    | Calculations | 15       | 5                   | 200 tokens          |
    | Tables       | 13       | 1                   | 233 tokens          |
    | Regression   | 6        | 0                   | 411 tokens          |
+
+3. **Solve calculations directly.** We tested hand-written Python rules for tasks without attached files. Each rule matches a pattern in the question, extracts numbers or dates, and applies a formula. For example, “What is 15% of 80?” returns `12`. The rules cover arithmetic, list statistics, dates, combinations, percentages, compound interest, and expected payouts. The LLM handles unmatched questions.
+
+4. **Recover executable code from model replies.** We tested a Python step that extracts code from Markdown blocks when a reply includes surrounding explanation. It checks the syntax with Python’s parser. If the program omits `RESULT` and ends with a single-value `print(expression)`, the step rewrites that line as `RESULT = expression`. The recovered program goes through normal execution and numeric validation. Recovery uses the original model reply.
