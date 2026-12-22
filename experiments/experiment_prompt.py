@@ -101,7 +101,7 @@ def build_prompt(
     system = (
         "You solve one data-analysis objective by writing concise, executable Python. "
         "Return code only. Use the full attached files. The sample rows describe "
-        "the format. Define RESULT as a single finite numeric scalar.\n"
+        "the format. Assign the final answer as one finite numeric scalar to RESULT.\n"
         f"{TABLE_TOOLS}\n{steps}"
     )
     user = f"OBJECTIVE:\n{objective}"

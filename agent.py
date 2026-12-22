@@ -43,13 +43,15 @@ def _route_task(objective: str, file_paths: list[str]) -> str:
     return "table"
 
 
-def _execute_answer(reply: str, file_paths: list[str], clock: Clock) -> float:
+def _execute_answer(
+    reply: str, file_paths: list[str], clock: Clock, csv_settings: dict | None = None
+) -> float:
     """Execute and validate a reply within the time left for this batch."""
     timeout_s = min(PROGRAM_TIMEOUT_S, clock.left())
     if timeout_s <= 0:
         raise TimeoutError("No time left to run the program")
 
-    result = execute_program(reply, file_paths, timeout_s=timeout_s)
+    result = execute_program(reply, file_paths, timeout_s=timeout_s, csv_settings=csv_settings)
     return validate_result(result)
 
 
@@ -71,6 +73,7 @@ class Agent:
         # Build the list that will store the prompts of the 8 tasks of this batch
         conversations = []
         task_indices = []
+        csv_settings_by_index = {}
  
         # Build the prompts and all the input data we will feed the LLM with
         for index, task in enumerate(tasks):
@@ -82,8 +85,10 @@ class Agent:
                 file_paths = task["files"]
                 # Make out the type of question
                 route = _route_task(objective, file_paths)
-                # If eligible build a data card of the attached files
-                data_card = build_data_card(objective, file_paths) if file_paths else None
+                # Only the card goes to the LLM. Keep the CSV settings for execution.
+                data_card = None
+                if file_paths:
+                    data_card, csv_settings_by_index[index] = build_data_card(objective, file_paths)
                 # Build the prompt associated with this question (deterministic)
                 conversation = build_prompt(objective, route, data_card)
             except Exception:
@@ -124,8 +129,9 @@ class Agent:
             pending = {} # Keep each submitted job linked to its original task index.
             for index, reply in zip(task_indices, replies):
                 if reply.strip():
-                    # Schedules _execute_answer() with the code generated (reply), its task files, and the shared clock. It returns a future immediately.
-                    future = workers.submit(_execute_answer, reply, tasks[index]["files"], clock)
+                    future = workers.submit(
+                        _execute_answer, reply, tasks[index]["files"], clock, csv_settings_by_index.get(index)
+                    )
                     pending[future] = index
                     # future holds a Python Future object. It’s a handle for one submitted job. The job’s numeric answer is available later through future.result().
 

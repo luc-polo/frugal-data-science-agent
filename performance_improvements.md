@@ -39,18 +39,22 @@ flowchart TD
    | Calculations | 15       | 5                   | 200 tokens          |
    | Tables       | 13       | 1                   | 233 tokens          |
    | Regression   | 6        | 0                   | 411 tokens          |
+
 We understand we must improve python code generated.
 
-We tested four changes against the original agent on the same 32 training tasks, then replayed the original replies to measure output recovery alone.
+We ran each configuration once on the same 36 experiment validation tasks. Each row adds one feature to the configuration above it. We used the original prompt for the schema-aware CSV helpers.
 
-| Run                                 | Training score | Mean batch time |
-| ----------------------------------- | -------------- | --------------- |
-| Original agent                      | 7/32           | 15.6 s          |
-| Deterministic calculation rules     | 12/32          | 14.2 s          |
-| Schema-aware CSV helpers            | 5/32           | 16.6 s          |
-| One retry with execution feedback   | 9/32           | 26.4 s          |
-| Output recovery alone (replay)      | 13/32          | Not measured    |
-| Calculation rules + output recovery | **14/32**      | **13.6 s**      |
+| Cumulative configuration            | Correct answers   | Mean batch time |
+| ----------------------------------- | ----------------: | --------------: |
+| Original agent                      | 11/36 (30.6%)     | 14.9 s          |
+| + Output recovery                   | 14/36 (38.9%)     | 13.6 s          |
+| + Schema-aware CSV helpers          | 16/36 (44.4%)     | 19.7 s          |
+| + Deterministic calculation rules   | 18/36 (50.0%)     | 17.4 s          |
+| + One retry with execution feedback | **19/36 (52.8%)** | 29.2 s          |
+
+An answer counts as correct when it falls within the task's numerical tolerance. Mean batch time averages five `solve()` calls, four with eight tasks and one with four. It excludes model loading.
+
+The final configuration retried up to three failed programs per batch, once each. Of the 12 retries, one produced an additional correct answer.
 
 3. **Solve calculations directly.** We tested hand-written Python rules for tasks without attached files. Each rule matches a pattern in the question, extracts numbers or dates, and applies a formula. For example, “What is 15% of 80?” returns `12`. The rules cover arithmetic, list statistics, dates, combinations, percentages, compound interest, and expected payouts. The LLM handles unmatched questions.
 

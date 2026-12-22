@@ -8,7 +8,9 @@ from pathlib import Path
 
 
 POSSIBLE_SEPARATORS = ",;\t|"
-MISSING_TOKENS = {"", "?", "-", "na", "n/a", "null", "none", "missing"}
+DEFAULT_MARKERS = {"?", "-", "missing"}
+MISSING_TOKENS = DEFAULT_MARKERS | {"", "na", "n/a", "null", "none"}
+MISSING_DEFINITION = re.compile(r"\s+means (?:it was )?(?:not recorded|missing)\b", re.I)
 
 
 def _detect_separator(text: str) -> str:
@@ -47,21 +49,50 @@ def _detect_decimal_format(values: list[str]) -> str:
 
 
 def _find_special_missing_rules(objective: str) -> list[str]:
-    """Find objective sentences that define a numeric value as not recorded."""
-    # Splitting the objective into sentences, cutting at every point (?,.,!)
-    sentences = re.split(r"(?<=[.!?])\s+", objective)
-
-    # Identify special Nan placeholder rules using regular-expression matching
+    """Keep the original wording of missing-value rules for the prompt."""
     return [
         sentence.strip()
-        for sentence in sentences
-        if "not recorded" in sentence.lower()
-        and re.search(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?!\w)", sentence)
+        for sentence in re.split(r"(?<=[.!?])\s+", objective)
+        if MISSING_DEFINITION.search(sentence)
+        or ("not recorded" in sentence.lower() and re.search(r"\d", sentence))
     ]
 
 
-def build_data_card(objective: str, file_paths: list[str]) -> str:
-    """Return a compact, human-readable description of a task's CSV files.
+def _apply_missing_rules(rules: list[str], descriptions: dict, csv_settings: dict) -> None:
+    """Apply a marker only when the rule identifies one file and column."""
+    for rule in rules:
+        definition = MISSING_DEFINITION.search(rule)
+        if not definition:
+            continue
+        subject = rule[:definition.start()]
+        # "The value -1 in the monthly rent column" or "A monthly rent of -1".
+        match = re.fullmatch(r"(?:the )?value (.+?) in (?:the )?(.+?) column", subject, re.I)
+        if match:
+            marker, label = match.groups()
+        else:
+            match = re.fullmatch(r"(?:an? |the )?(.+) of (.+)", subject, re.I)
+            if not match:
+                continue
+            label, marker = match.groups()
+
+        label = label.strip("'\"` ").lower()
+        matches = [key for key in descriptions if key[1].lower() == label]
+        if not matches:
+            # "Loan duration" can be described as "Duration of the loan".
+            words = re.findall(r"[a-z0-9]+", label)
+            if not words:
+                continue
+            matches = [
+                key for key, description in descriptions.items()
+                if all(re.search(rf"\b{word}(?:s|d|ed)?\b", description, re.I) for word in words)
+            ]
+        if len(matches) == 1:
+            filename, column = matches[0]
+            csv_settings[filename]["na_values"][column].append(marker.strip("'\"` "))
+
+
+def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
+    """Return the LLM's data card and the pandas settings for read_table().
 
     The function follows seven steps:
 
@@ -70,8 +101,8 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
     3. Detect each file's separator and decimal convention.
     4. Report its dimensions and physical column names.
     5. Include its first two or three raw data rows.
-    6. Identify observed placeholders and numeric not-recorded rules from the objective.
-    7. Return all this information as one compact text card for the LLM.
+    6. Identify observed placeholders and missing-value rules from the objective.
+    7. Match each rule to a column using the data dictionary.
     """
     # Converts every path string into a Path object.
     paths = [Path(path) for path in file_paths]
@@ -85,6 +116,10 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
     # Start constructing the card
     sections = ["DATA CARD"]
     special_missing_rules = _find_special_missing_rules(objective)
+    # A general declaration applies to all columns. Numeric rules below are column-specific.
+    declared = re.findall(r"""\bMissing values are written ['"]([^'"]+)['"](?=[.;]|$)""", objective, re.I)
+    csv_settings = {}
+    descriptions = {}
 
     # Iterate over all the data files in file_paths
     for path in data_paths:
@@ -99,16 +134,20 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
         rows = [row for row in rows if any(cell.strip() for cell in row)]
         columns = rows[0] if rows else []
         data_rows = rows[1:]
-        # Flattens all data cells into one list and removes surrounding spaces.
+        # Detect each format once for both the data card and read_table().
         values = [cell.strip() for row in data_rows for cell in row]
-
-        
-        missing_values = {
-            "empty cell" if value == "" else value
-            for value in values # Examines every cell value.
-            if value.lower() in MISSING_TOKENS # Keeps only recognised placeholders such as ?, -, n/a, or missing
+        decimal_format = _detect_decimal_format(values)
+        observed = {value for value in values if value.lower() in MISSING_TOKENS}
+        markers = sorted(DEFAULT_MARKERS | observed | set(declared))
+        csv_settings[path.name] = {
+            "sep": separator,
+            "decimal": "," if decimal_format == "comma" else ".",
+            "na_values": {column: markers.copy() for column in columns},
         }
-        # Sorts and combines the missing values placeholders:
+        for column in columns:
+            descriptions[path.name, column] = ""
+
+        missing_values = {value or "empty cell" for value in observed}
         missing_text = ", ".join(sorted(missing_values)) or "none observed"
 
         #Select sample rows
@@ -124,7 +163,7 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
                 f"File: {path.name}",
                 f"Shape: {len(data_rows)} rows × {len(columns)} columns",
                 f'Separator: "{separator_text}"',
-                f"Decimal format: {_detect_decimal_format(values)}",
+                f"Decimal format: {decimal_format}",
                 f"Columns: {', '.join(columns)}",
                 f"Observed missing token: {missing_text}",
                 "Sample rows:",
@@ -145,6 +184,14 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
     # Add the dictionary to the card
     if dictionary_path is not None:
         dictionary = dictionary_path.read_text(encoding="utf-8-sig").rstrip("\n")
+        separator = _detect_separator(dictionary) if dictionary else ","
+        csv_settings[dictionary_path.name] = {
+            "sep": separator, "decimal": ".", "na_values": sorted(DEFAULT_MARKERS)
+        }
+        for entry in csv.DictReader(dictionary.splitlines(), delimiter=separator):
+            key = entry.get("file"), entry.get("column")
+            if key in descriptions:
+                descriptions[key] = entry.get("description") or ""
         sections.extend(
             [
                 "",
@@ -155,4 +202,5 @@ def build_data_card(objective: str, file_paths: list[str]) -> str:
     else:
         sections.extend(["", "Data dictionary: not provided"])
 
-    return "\n".join(sections)
+    _apply_missing_rules(special_missing_rules, descriptions, csv_settings)
+    return "\n".join(sections), csv_settings

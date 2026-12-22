@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+import ast
+import re
+
 from agent_core.config import PROGRAM_TIMEOUT_S
+from agent_core.csv_helpers import build_csv_helpers
+from agent_core.profiler import build_data_card
 from dsh import ExecResult, run_python
+
+
+# A Python block can have explanatory text before or after it.
+_PYTHON_BLOCK = re.compile(
+    r"^[ \t]*```(?:python|py)?[ \t]*\r?\n"
+    r"(.*?)(?:^[ \t]*```[ \t]*\r?$|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
 
 
 def _strip_code_fence(reply: str) -> str:
@@ -11,7 +24,6 @@ def _strip_code_fence(reply: str) -> str:
     code = reply.strip()
     lines = code.splitlines()
 
-    # if the code has mtwo lines or less it can not have opening Markdown fence on the first line and a closing fence on the last line
     if len(lines) < 2:
         return code
 
@@ -23,11 +35,56 @@ def _strip_code_fence(reply: str) -> str:
     return code
 
 
+def _recover_code(reply: str) -> str:
+    """Try the full reply first, then any Python blocks inside it."""
+    code = _strip_code_fence(reply)
+    for candidate in [code, *_PYTHON_BLOCK.findall(reply)]:
+        candidate = candidate.strip()
+        try:
+            tree = ast.parse(candidate)  # Check syntax without running the code.
+        except (SyntaxError, ValueError):
+            continue
+
+        # Keep an existing RESULT assignment, even if the program also prints.
+        if any(
+            isinstance(node, ast.Name)
+            and node.id == "RESULT"
+            and isinstance(node.ctx, ast.Store)
+            for node in ast.walk(tree)
+        ):
+            return candidate
+
+        # Only replace a final print(value) with RESULT = value.
+        if not tree.body or not isinstance(tree.body[-1], ast.Expr):
+            continue
+        call = tree.body[-1].value
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "print"
+            and len(call.args) == 1
+            and not isinstance(call.args[0], ast.Starred)
+            and not call.keywords
+        ):
+            tree.body[-1] = ast.Assign(
+                targets=[ast.Name(id="RESULT", ctx=ast.Store())],
+                value=call.args[0],
+            )
+            return ast.unparse(ast.fix_missing_locations(tree))
+
+    return code  # Let the runner report the original error.
+
+
 def execute_program(
     reply: str,
     file_paths: list[str],
     timeout_s: float = PROGRAM_TIMEOUT_S,
+    csv_settings: dict | None = None,
 ) -> ExecResult:
     """Execute one generated program beside its task files."""
-    code = _strip_code_fence(reply)
+    code = _recover_code(reply)
+    if file_paths:
+        if csv_settings is None:  # Standalone calls outside Agent.solve().
+            _, csv_settings = build_data_card("", file_paths)
+        code = build_csv_helpers(csv_settings) + "\n" + code
     return run_python(code, file_paths, timeout_s=timeout_s)
