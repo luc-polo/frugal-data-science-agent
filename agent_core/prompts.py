@@ -16,19 +16,18 @@ CSV_PROMPT = (
     "You solve one data-analysis objective by writing concise, executable Python. "
     "Return code only. Use the full attached files. The sample rows describe "
     "the format. Define RESULT as a single finite numeric scalar.\n"
-    "Available functions (already defined in the Python runner):\n"
-    "- read_table('file.csv') returns a pandas DataFrame, sets the CSV separator and "
-    "decimal mark automatically, and recognizes ordinary missing tokens.\n"
-    "- num(df['column']) returns a numeric Series including for unit-suffixed values. "
-    "It accepts decimal=',' and missing=-1 when specified. Missing values become NaN. "
-    "Percent values stay in percentage points.\n\n"
+    "The Python runner already defines tables, a dictionary of pandas DataFrames. "
+    "Use df = tables['file.csv'] with the exact filename shown in the data card. "
+    "Never redefine tables or call pd.read_csv(). Missing values are NaN. "
+    "Columns with a consistent numeric unit are already converted to numbers. "
+    "Percentages stay in percentage points.\n\n"
 )
 
 TABLE_STEPS = (
     "Use the dictionary to select the exact physical columns for each file. "
-    "Use num() on the columns used for numerical filters and computations. "
     "Apply the specified missing and deduplication rules to relevant columns. "
-    "For joins, normalize key case as requested before merging on explicit columns. "
+    "For joins, merge on explicit columns. Use keys marked as already normalized in the data card "
+    "without changing them. Otherwise normalize the keys as requested. "
     "For dates, use pd.to_datetime with the stated date format. "
     "Apply filters before aggregation and round only the final answer."
 )
@@ -36,7 +35,7 @@ TABLE_STEPS = (
 FIT_STEPS = (
     "Use the dictionary to map features, target, filters and row identifiers "
     "to the exact physical columns. Select only the requested features in the same "
-    "order for both files. Convert those columns with num() and drop missing rows "
+    "order for both files. Drop missing rows "
     "only for the necessary columns. Apply any training-row filter before fitting. "
     "Use LinearRegression() for OLS with intercept or "
     "LogisticRegression(penalty=None, max_iter=1500, tol=1e-9) for unregularized "

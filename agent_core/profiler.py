@@ -91,18 +91,84 @@ def _apply_missing_rules(rules: list[str], descriptions: dict, csv_settings: dic
             csv_settings[filename]["na_values"][column].append(marker.strip("'\"` "))
 
 
+def _apply_join_rule(objective: str, tables: dict, csv_settings: dict) -> str | None:
+    """Configure a join only if one column pair confirms the stated formatting rule."""
+    if len(tables) != 2:
+        return None
+
+    lower = re.findall(
+        r"\blower ?case in ([\w.-]+\.csv)|([\w.-]+\.csv) writes the [^.;]+? key in lower ?case",
+        objective, re.I,
+    )
+    prefixes = re.findall(
+        r"""\bIn ([\w.-]+\.csv),? the [^.;]+? key carries the prefix ['"]([^'"]+)['"]( and leading zeros)?""",
+        objective, re.I,
+    )
+    if len(lower) + len(prefixes) != 1:
+        return None
+    if lower:
+        source = lower[0][0] or lower[0][1]
+        rule = {"uppercase": True}
+    else:
+        source, prefix, zeros = prefixes[0]
+        rule = {"prefix": prefix, "strip_zeros": bool(zeros)}
+    if source not in tables:
+        return None
+    other = next(name for name in tables if name != source)
+
+    matches = []
+    for column, values in tables[source].items():
+        raw = set(values)
+        if len(raw) < 2 or "" in raw or raw.intersection(csv_settings[source]["na_values"][column]):
+            continue
+        if lower:
+            normalized = {value.upper() for value in raw}
+        else:
+            if not all(value.startswith(prefix) for value in raw):
+                continue
+            normalized = {value.removeprefix(prefix) for value in raw}
+            if zeros:
+                if not all(value.isdigit() for value in normalized):
+                    continue
+                normalized = {value.lstrip("0") or "0" for value in normalized}
+        # Never collapse two different identifiers into one.
+        if "" in normalized or len(normalized) != len(raw):
+            continue
+
+        for key, ids in tables[other].items():
+            target = set(ids)
+            if "" in target or target.intersection(csv_settings[other]["na_values"][key]):
+                continue
+            # Every transformed ID must exist, and one side must be a unique lookup.
+            if not raw.isdisjoint(target) or not normalized.issubset(target):
+                continue
+            if len(target) == len(ids) or (len(raw) == len(values) and normalized == target):
+                matches.append((column, key))
+
+    if len(matches) != 1:
+        return None
+    column, key = matches[0]
+    csv_settings[source]["join_key"] = {"column": column, **rule}
+    csv_settings[other]["join_key"] = {"column": key}
+    return (
+        "Join keys in the preloaded tables are already normalized as strings. "
+        f"Merge tables[{source!r}] on {column!r} with tables[{other!r}] on {key!r}."
+    )
+
+
 def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
     """Return the LLM's data card and the pandas settings for read_table().
 
-    The function follows seven steps:
+    The function follows eight steps:
 
     1. Find ``data_dictionary.csv`` and keep its content unchanged.
     2. Inspect every other attached CSV file.
-    3. Detect each file's separator and decimal convention.
+    3. Detect each file's separator, decimal convention and deduplication instructions.
     4. Report its dimensions and physical column names.
     5. Include its first two or three raw data rows.
     6. Identify observed placeholders and missing-value rules from the objective.
     7. Match each rule to a column using the data dictionary.
+    8. Check the requested join key normalization against both files.
     """
     # Converts every path string into a Path object.
     paths = [Path(path) for path in file_paths]
@@ -116,10 +182,17 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
     # Start constructing the card
     sections = ["DATA CARD"]
     special_missing_rules = _find_special_missing_rules(objective)
+    # Only flag files explicitly named in a request to count each row once.
+    deduplicate_files = re.findall(
+        r"\b([\w.-]+\.csv)(?:\s+contains duplicated? rows(?:\s*\([^)]*\))?)?"
+        r"\s*[:;]\s*(?:keep one copy of each|count each [^.;]+? once)\b",
+        objective.lower(),
+    )
     # A general declaration applies to all columns. Numeric rules below are column-specific.
     declared = re.findall(r"""\bMissing values are written ['"]([^'"]+)['"](?=[.;]|$)""", objective, re.I)
     csv_settings = {}
     descriptions = {}
+    join_tables = {}
 
     # Iterate over all the data files in file_paths
     for path in data_paths:
@@ -134,12 +207,20 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
         rows = [row for row in rows if any(cell.strip() for cell in row)]
         columns = rows[0] if rows else []
         data_rows = rows[1:]
+        # Reuse the parsed rows for comparing columns across two well-formed files.
+        if (
+            len(data_paths) == 2
+            and len(set(columns)) == len(columns)
+            and all(len(row) == len(columns) for row in data_rows)
+        ):
+            join_tables[path.name] = dict(zip(columns, zip(*data_rows)))
         # Detect each format once for both the data card and read_table().
         values = [cell.strip() for row in data_rows for cell in row]
         decimal_format = _detect_decimal_format(values)
         observed = {value for value in values if value.lower() in MISSING_TOKENS}
         markers = sorted(DEFAULT_MARKERS | observed | set(declared))
         csv_settings[path.name] = {
+            "deduplicate": path.name.lower() in deduplicate_files,
             "sep": separator,
             "decimal": "," if decimal_format == "comma" else ".",
             "na_values": {column: markers.copy() for column in columns},
@@ -161,6 +242,7 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
             [
                 "",
                 f"File: {path.name}",
+                f"Preloaded DataFrame: tables[{path.name!r}]",
                 f"Shape: {len(data_rows)} rows × {len(columns)} columns",
                 f'Separator: "{separator_text}"',
                 f"Decimal format: {decimal_format}",
@@ -171,6 +253,9 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
                 *(sample_rows or ["(no data rows)"]),
             ]
         )
+
+        if csv_settings[path.name]["deduplicate"]:
+            sections.append("The shape and samples are raw. The preloaded table has exact duplicate rows removed.")
 
     if special_missing_rules:
         sections.extend(
@@ -203,4 +288,7 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
         sections.extend(["", "Data dictionary: not provided"])
 
     _apply_missing_rules(special_missing_rules, descriptions, csv_settings)
+    join_note = _apply_join_rule(objective, join_tables, csv_settings)
+    if join_note:
+        sections.extend(["", join_note])
     return "\n".join(sections), csv_settings
