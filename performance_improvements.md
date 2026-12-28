@@ -40,22 +40,24 @@ flowchart TD
    | Tables       | 13       | 1                   | 233 tokens          |
    | Regression   | 6        | 0                   | 411 tokens          |
 
-We understand we must improve python code generated.
+## First batch of new features
 
-We ran each configuration once on the same 36 experiment validation tasks. Each row adds one feature to the configuration above it. We used the original prompt for the schema-aware CSV helpers.
+Each row after the original agent adds one feature. All runs used Qwen2.5-Coder-1.5B-Instruct on the Mac GPU and the same 36 experiment validation tasks in the same order. The first two rows use the saved baseline runs.
 
-| Cumulative configuration            | Correct answers   | Mean batch time |
-| ----------------------------------- | ----------------: | --------------: |
-| Original agent                      | 11/36 (30.6%)     | 14.9 s          |
-| + Output recovery                   | 14/36 (38.9%)     | 13.6 s          |
-| + Schema-aware CSV helpers          | 16/36 (44.4%)     | 19.7 s          |
-| + Deterministic calculation rules   | 18/36 (50.0%)     | 17.4 s          |
-| + One retry with execution feedback | **19/36 (52.8%)** | 29.2 s          |
+| Cumulative configuration | Calculations | Tables | Regression | Correct answers | Mean batch time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original agent | 6/12 | 4/17 | 1/7 | 11/36 (30.6%) | 14.88 s |
+| + Output recovery | 9/12 | 4/17 | 1/7 | 14/36 (38.9%) | 13.58 s |
+| + Schema-aware CSV helpers | 9/12 | 9/17 | 1/7 | 19/36 (52.8%) | 18.68 s |
+| + Deterministic calculation rules | 11/12 | 9/17 | 1/7 | 21/36 (58.3%) | 17.18 s |
+| + One retry with targeted feedback **(current agent)** | 11/12 | 12/17 | 1/7 | **24/36 (66.7%)** | **23.86 s** |
 
 An answer counts as correct when it falls within the task's numerical tolerance. Mean batch time averages five `solve()` calls, four with eight tasks and one with four. It excludes model loading.
 
-The final configuration retried up to three failed programs per batch, once each. Of the 12 retries, one produced an additional correct answer.
+3. **Output recovery.** We tested a Python step that extracts code from Markdown blocks when a reply includes surrounding explanation. It checks the syntax with Python’s parser. If the program omits `RESULT` and ends with a single-value `print(expression)`, the step rewrites that line as `RESULT = expression`. The recovered program goes through normal execution and numeric validation. Recovery uses the original model reply.
 
-3. **Solve calculations directly.** We tested hand-written Python rules for tasks without attached files. Each rule matches a pattern in the question, extracts numbers or dates, and applies a formula. For example, “What is 15% of 80?” returns `12`. The rules cover arithmetic, list statistics, dates, combinations, percentages, compound interest, and expected payouts. The LLM handles unmatched questions.
+4. **Schema-aware CSV helpers.** Before the generated code runs, [`read_table()`](agent_core/csv_helpers.py) loads each CSV using the separator, decimal mark and missing-value markers identified by the profiler. It converts consistent numeric columns, handles dates according to how the code uses them, removes duplicate rows when requested and standardises matching join keys. The generated code can then access each prepared table by filename, for example `tables["sales.csv"]`.
 
-4. **Recover executable code from model replies.** We tested a Python step that extracts code from Markdown blocks when a reply includes surrounding explanation. It checks the syntax with Python’s parser. If the program omits `RESULT` and ends with a single-value `print(expression)`, the step rewrites that line as `RESULT = expression`. The recovered program goes through normal execution and numeric validation. Recovery uses the original model reply.
+5. **Deterministic calculation rules.** We tested hand-written Python rules for tasks without attached files. Each rule matches a pattern in the question, extracts numbers or dates, and applies a formula. For example, “What is 15% of 80?” returns `12`. The rules cover arithmetic, list statistics, dates, combinations, percentages, compound interest, and expected payouts. The LLM handles unmatched questions.
+
+6. **One retry with targeted feedback.** When a program fails to run or produce a valid `RESULT`, the agent asks Qwen to correct it. The [retry prompt](agent_core/prompts.py) includes the original prompt, the failed code, the error message (exception retrieved in the traceback using regex), the failing line when available (retrieved in the traceback using regex) and one hint (generated with if else rules based on the error type). With at least five seconds of usable time left, the agent retries up to three programs per batch, once each.

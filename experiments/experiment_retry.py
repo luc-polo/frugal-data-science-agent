@@ -35,6 +35,8 @@ def _repair_prompt(record: dict) -> list[dict]:
 class RetryAgent(Agent):
     """Keep accepted answers and repair up to three failed programs."""
 
+    retry_limit = 0  # Only run this experiment's retry when using the main agent.
+
     def solve(self, tasks: list[dict]) -> list[dict]:
         clock = Clock(seconds=40.0, margin=SAFETY_MARGIN_S)
         original_logging = self.log_model_io

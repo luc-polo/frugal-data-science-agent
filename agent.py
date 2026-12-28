@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait
 
+from agent_core.calculation_rules import solve_rule
 from agent_core.config import (
     EXECUTION_RESERVE_S,
     LLM_BATCH_SIZE,
     MAX_NEW_TOKENS,
+    MAX_RETRIES_PER_BATCH,
     MAX_WORKERS,
+    MIN_RETRY_BUDGET_S,
     MODEL_ID,
     PROGRAM_TIMEOUT_S,
+    RETRY_EXECUTION_RESERVE_S,
+    RETRY_TOKEN_LIMIT,
     SAFETY_MARGIN_S,
 )
-from agent_core.executor import execute_program
+from agent_core.executor import _recover_code, execute_program
 from agent_core.profiler import build_data_card
-from agent_core.prompts import build_prompt
+from agent_core.prompts import build_prompt, build_retry_prompt
 from agent_core.validation import validate_result
 from dsh import Clock, load_llm
 
@@ -58,6 +63,8 @@ def _execute_answer(
 class Agent:
     """Coordinate model generation and the deterministic pipeline."""
 
+    retry_limit = MAX_RETRIES_PER_BATCH
+
     def __init__(self, log_model_io: bool = False):
         self.log_model_io = log_model_io
         self.last_batch_log: list[dict] = []
@@ -67,6 +74,9 @@ class Agent:
         """Orchestrates all the pipeline to return one numeric answer per task in the original order."""
         clock = Clock(seconds=40.0, margin=SAFETY_MARGIN_S)
         self.last_batch_log = []
+        if self.log_model_io:
+            # Keep one log per input, including tasks answered without the model.
+            self.last_batch_log = [{"id": t["id"], "messages": None, "reply": None} for t in tasks]
 
         # Build the dictionnary that will store future answer to the 8 tasks of this batch
         answers = [{"id": task["id"], "answer": 0.0} for task in tasks]
@@ -83,7 +93,15 @@ class Agent:
             try:
                 objective = task["objective"]
                 file_paths = task["files"]
-                # Make out the type of question
+                # Rules only handle recognised calculations without attached files.
+                match = solve_rule(objective, file_paths)
+                if match is not None:
+                    answer, rule = match
+                    answers[index]["answer"] = answer
+                    if self.log_model_io:
+                        self.last_batch_log[index].update(stage="rules", rule=rule, result=answer)
+                    continue
+
                 route = _route_task(objective, file_paths)
                 # Only the card goes to the LLM. Keep the CSV settings for execution.
                 data_card = None
@@ -96,61 +114,88 @@ class Agent:
 
             conversations.append(conversation)
             task_indices.append(index)
+            if self.log_model_io:
+                self.last_batch_log[index]["messages"] = conversation
 
         # Reserve these seconds for running and validating the programs after generation.
         generation_time = clock.left() - EXECUTION_RESERVE_S
         if not conversations or generation_time <= 0:
             return answers
 
-        # If activated save the generated llm prompt to logs in order to improve/debug the system
-        if self.log_model_io:
-            self.last_batch_log = [
-                {"id": tasks[index]["id"], "messages": messages, "reply": None}
-                for index, messages in zip(task_indices, conversations)
-            ]
-        
-        # Lunch LLM call for the 8 tasks in parallel 
+        # Generate programs for the remaining tasks in one batch.
         try:
             replies = self.generate_programs(conversations, max_time=generation_time)
         except Exception:
             return answers
         
-        # If activated save the generated python code to logs in order to improve/debug the system
-        for record, reply in zip(self.last_batch_log, replies):
-            record["reply"] = reply
+        if self.log_model_io:
+            for index, reply in zip(task_indices, replies):
+                self.last_batch_log[index]["reply"] = reply
 
         if clock.left() <= 0:
             return answers
 
-        # Lunch code execution by batches of 3
-        workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
-        try:
-            
-            pending = {} # Keep each submitted job linked to its original task index.
-            for index, reply in zip(task_indices, replies):
+        def run_programs(indices, programs, *, retry=False):
+            """Use the same executor, CSV settings and clock for both attempts."""
+            errors = {}
+            pending = {}
+            for index, reply in zip(indices, programs):
                 if reply.strip():
                     future = workers.submit(
                         _execute_answer, reply, tasks[index]["files"], clock, csv_settings_by_index.get(index)
                     )
                     pending[future] = index
-                    # future holds a Python Future object. It’s a handle for one submitted job. The job’s numeric answer is available later through future.result().
-
-            logs_by_index = dict(zip(task_indices, self.last_batch_log))
 
             # Wait for the jobs within the time left in this solve() call.
             finished, _ = wait(pending, timeout=max(0.0, clock.left()))
             for future in finished:
                 index = pending[future]
-                record = logs_by_index.get(index)
+                record = self.last_batch_log[index] if self.log_model_io else None
                 try:
                     answer = future.result()
                 except Exception as error:
+                    errors[index] = f"{type(error).__name__}: {error}"
                     if record is not None:
-                        record["error"] = f"{type(error).__name__}: {error}"
+                        record["retry_error" if retry else "error"] = errors[index]
                 else:
                     answers[index]["answer"] = answer
                     if record is not None:
+                        if retry:
+                            record["initial_error"] = record.pop("error")
                         record["result"] = answer
+            return errors
+
+        workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+        try:
+            errors = run_programs(task_indices, replies)
+            if not errors or not self.retry_limit or clock.left() < MIN_RETRY_BUDGET_S:
+                return answers
+
+            # Select by input order, independently of when the workers finished.
+            failed = sorted(errors)[:self.retry_limit]
+            retry_prompts = []
+            try:
+                for index, messages, reply in zip(task_indices, conversations, replies):
+                    if index in failed:
+                        route = _route_task(tasks[index]["objective"], tasks[index]["files"])
+                        retry_prompts.append(build_retry_prompt(messages, _recover_code(reply), errors[index], route))
+
+                corrections = self.llm.chat(
+                    retry_prompts,
+                    max_new_tokens=RETRY_TOKEN_LIMIT,
+                    temperature=0.0,
+                    batch_size=len(retry_prompts),
+                    thinking=False,
+                    max_time=clock.left() - RETRY_EXECUTION_RESERVE_S,
+                )
+            except Exception:
+                return answers
+
+            if self.log_model_io:
+                for index, prompt, reply in zip(failed, retry_prompts, corrections):
+                    self.last_batch_log[index].update(retry_messages=prompt, retry_reply=reply)
+            if clock.left() > 0:
+                run_programs(failed, corrections, retry=True)
         finally:
             workers.shutdown(wait=False, cancel_futures=True)
 

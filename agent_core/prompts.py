@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 
 CALC_PROMPT = (
     "Write a short Python program that solves the objective.\n"
@@ -67,4 +69,53 @@ def build_prompt(
     return [
         {"role": "system", "content": SYSTEM_PROMPTS[route]},
         {"role": "user", "content": user_content},
+    ]
+
+
+def _retry_hint(error: str, route: str) -> str:
+    """Give the model one hint about the exception."""
+    if route == "fit":
+        if "intercept" in error:
+            return "Use LinearRegression() with no arguments. It already fits an intercept."
+        if "KeyError" in error:
+            return "The target is in train only. Never select the target or drop missing targets on test."
+        return (
+            "Use only requested numeric predictors. First filter the training frame, "
+            "then dropna on features + [target] together. Keep the same rows for X and y."
+        )
+    if "KeyError" in error or "IndexingError" in error:
+        if route == "table":
+            return (
+                "Check which table owns each column. Merge first using left_on and right_on, "
+                "then filter and aggregate on the merged frame."
+            )
+        return "Check key names before indexing."
+    if "non-finite" in error or "NaN" in error:
+        return "Check for empty filters. Keep numbers as floats. Use dropna on required columns only."
+    if "str accessor" in error:
+        return "The column is already numeric. Use it directly without .str."
+    if "plain number" in error:
+        return "A list is invalid. Reduce to the single statistic requested."
+    return "Check types and variable definitions before using them."
+
+
+def build_retry_prompt(messages: list[dict], code: str, error: str, route: str) -> list[dict]:
+    """Append the recovered program and targeted execution feedback to the original prompt."""
+    lines = error.strip().splitlines()
+    exception = next(
+        (line for line in reversed(lines) if re.match(r"^(?:\w+\.)*\w*(?:Error|Exception):", line)),
+        lines[-1],
+    )[:240]
+    trace = re.findall(r'File "solution.py", line \d+[^\n]*\n\s*([^\n]+)', error)
+    location = f"Failing line: {trace[-1][:200]}\n" if trace else ""
+    instruction = (
+        f"{location}Exception: {exception}\n{_retry_hint(exception, route)}\n"
+        "Fix the program. Preserve the requested filters, calculation and rounding. "
+        "Return the entire corrected Python program in under 12 lines. "
+        "No comments, Markdown or explanation. End with RESULT = one number."
+    )
+    return [
+        *messages,
+        {"role": "assistant", "content": code},
+        {"role": "user", "content": instruction},
     ]

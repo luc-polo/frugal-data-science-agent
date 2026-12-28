@@ -16,5 +16,11 @@ MAX_WORKERS = 3
 
 EXECUTION_RESERVE_S = 12.0
 
+# One targeted retry per failed program, within the original batch deadline.
+MAX_RETRIES_PER_BATCH = 3
+MIN_RETRY_BUDGET_S = 5.0
+RETRY_EXECUTION_RESERVE_S = 2.5
+RETRY_TOKEN_LIMIT = 256
+
 # Maximum time in seconds for one generated program.
 PROGRAM_TIMEOUT_S = 8.0

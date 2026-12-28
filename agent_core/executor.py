@@ -86,5 +86,5 @@ def execute_program(
     if file_paths:
         if csv_settings is None:  # Standalone calls outside Agent.solve().
             _, csv_settings = build_data_card("", file_paths)
-        code = build_csv_helpers(csv_settings) + "\n" + code
+        code = build_csv_helpers(csv_settings, code) + "\n" + code
     return run_python(code, file_paths, timeout_s=timeout_s)

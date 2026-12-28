@@ -4,9 +4,19 @@ The project is organised as a pipeline. `agent.py` coordinates `agent_core`; `ds
 
 ## Block 0 — Orchestration
 
-`Agent.solve(tasks)` coordinates the blocks below for each batch of up to eight tasks. It builds the prompts, calls the model, runs the generated Python programs, and validates their results.
+`Agent.solve(tasks)` first tries to answer recognised calculations directly. For the remaining tasks, it builds prompts, calls the model in a batch, runs the generated Python programs, and validates their results. If time permits, it asks the model to correct up to three failed programs once.
 
 It keeps a safety margin within the 40-second limit and reserves time for execution. It returns one numeric answer per task in the original order, with `0.0` for failed or unfinished tasks.
+
+### Deterministic calculation rules
+
+[`solve_rule()`](agent_core/calculation_rules.py) solves common maths questions without asking the model to write Python. For example, “What is 15% of 80?” gives `15 × 80 / 100 = 12`.
+
+1. For a task without files, regular expressions identify the operation and extract numbers, dates and any requested decimal precision.
+2. The matching rule computes the answer using Python or the harness calculator. The seven groups cover arithmetic, statistics, dates, integer operations and combinations, compound interest, percentages, and expected payouts.
+3. If the result is finite, the agent applies any requested rounding and stores the answer. If no rule matches, the calculation fails, or the task has files, the agent continues to the router.
+
+With `--model-log`, direct answers record `stage="rules"`, the rule name and the numeric result. Their prompt and reply are empty because the model was skipped.
 
 ## Block 1 - Router
 
@@ -21,13 +31,22 @@ The function returns `"calc"`, `"fit"`, or `"table"`.
 
 ## Block 2 — Schema profiler
 
-`build_data_card(objective, file_paths)` prepares a compact file context for the LLM. It preserves `data_dictionary.csv` unchanged. For each data file, it reports the name, dimensions, separator, decimal mark, physical column names, observed missing-value tokens, and the first three raw rows.
+[`build_data_card(objective, file_paths)`](agent_core/profiler.py) inspects the objective and attached CSV files. It returns a data card and per-file CSV settings.
 
-- We identify the separator with a helper: `_detect_separator`. It uses `csv.Sniffer`, with a header-frequency fallback.
-- We detect the decimal format with a helper: `_detect_decimal_format`. It uses regular-expression matching (for example, `re.compile(r"^[+-]?\d+,\d+(?:\s*[^\d].*)?$")`) to identify decimal commas or points.
-- We identify missing values by comparing every cell value with a hard-coded list of potential NaN placeholders. We also scan the objective for task-specific numeric missing-value placeholders, such as `-1`. This process uses regular-expression matching.
+### Outputs
 
-`Agent.solve()` sends the data card to the prompt builder and the per-file CSV settings to the executor. The profiler applies a special marker only when the column name or dictionary description identifies a single column.
+- **Data card.** `Agent.solve()` sends this summary to the prompt builder. It includes the data dictionary when available and each data file's name, dimensions, separator, decimal mark, column names, observed missing-value markers and up to three raw sample rows. It also tells the model when the helpers will remove duplicates or normalise join keys.
+- **Per-file CSV settings.** `Agent.solve()` passes these settings to the executor. They tell `read_table()` in Block 5.1 how to parse each file and its dates, which values to treat as missing and whether to remove duplicates or normalise join keys.
+
+### Methods used
+
+1. **Separator detection.** The profiler runs `csv.Sniffer` on the first ten lines. If detection fails, it selects the candidate separator that appears most often in the header.
+2. **Decimal mark detection.** Regular expressions identify decimal commas and points in values such as `12,50` and `12.50`.
+3. **Missing-value detection.** The profiler checks cells for common placeholders. Common placeholders are detected by comparing cell values against a predefined list (?, -, missing, NA, N/A, null, none, etc.) The profiler also reads the objective for additional missing-value rules (regex only). It records a rule like “`-1` means missing rent” only if it finds exactly one rent column.
+4. **Duplicate-removal instructions.** It consists in flagging instructions of removing all duplicate rows in the objective, for identified files. The profiler flags a file when the objective names it and asks to keep one copy of each row or count each row once (it only uses regex).
+5. **Join-key checks.** The profiler uses regex to identify differences in ID formatting mentioned in the objective. It then checks whether every reformatted ID from one table appears in the other. If exactly one pair of columns passes the checks, we keep the rule.
+6. **Date detection.** The profiler identifies which CSV columns contain dates or timestamps and determines their format so `read_table()` can interpret them correctly. It uses a regular expression to recognise patterns such as `2024-12-25` (year-month-day). For dates with slashes, the objective must specify whether the day or month comes first. The profiler records the format only if every non-missing value is valid in that format. It skips join keys.
+
 
 ## Block 3 — Prompt builder
 
@@ -49,14 +68,35 @@ The function returns one reply per conversation in the original order. These rep
 
 ## Block 5 — Executor
 
-`execute_program()` supplies the generated program with `read_table()`, which reuses the detected separator, decimal mark and missing values for each column.
-
 `Agent.solve()` uses a `ThreadPoolExecutor` to run up to `MAX_WORKERS` programs at a time, with three workers by default.
 
-- We use `_strip_code_fence()` to remove a surrounding pair of triple backticks if the model wraps its code in Markdown.
-- We pass the cleaned code and file paths to `dsh.run_python()`. It runs the code in a fresh Python subprocess with the task files available by filename. 
+[`execute_program()`](agent_core/executor.py) uses `_recover_code()` to extract Python from the model's reply. If the program lacks a `RESULT` assignment and ends with a simple `print(value)`, it rewrites that line as `RESULT = value`. For tasks with files, the executor places the CSV helpers before the recovered code.
 
-The function returns the `ExecResult` from `dsh.run_python()`. It includes the value assigned to `RESULT` on success or an error message on failure, along with captured output and execution time. This result is passed to the numeric validator in the next block.
+`dsh.run_python()` runs the program in a fresh Python subprocess with the task files available by filename. It returns an `ExecResult` containing the value of `RESULT` or an error message, along with captured output and execution time. Block 6 validates this result.
+
+### Block 5.1 — Schema-aware CSV helpers
+
+[`build_csv_helpers(csv_settings, code)`](agent_core/csv_helpers.py) supplies the subprocess with `read_table()` and the settings from Block 2. Before the model's code runs, `read_table()` loads each CSV into a pandas DataFrame. The generated program accesses these DataFrames by filename through the `tables` dictionary.
+
+1. **CSV parsing and missing values.** `read_table()` passes the separator, decimal mark and missing-value markers to `pandas.read_csv()`. This lets pandas treat `-1` as missing in a distance column while preserving a valid temperature of `-1`.
+2. **Duplicate removal.** For files flagged by the profiler, the helper keeps one copy of each exact row. Rows that share an ID but differ in another column remain separate.
+3. **Join-key normalisation.** The helper reads both identified keys as strings and applies the rule selected by the profiler. It uppercases one key or removes a specified prefix and, if requested, leading zeros. The generated program performs the join.
+4. **Automatic numeric conversion.** The helper uses regular expressions to separate numbers from units in text columns, skipping identified join keys. It converts a column only when every non-missing value parses and all values use the same unit or have no unit. Percentages stay in percentage points, so `12%` becomes `12.0`.
+
+   For example, in development task `d_032`, the model sees `160 km` in the raw sample from `deliveries.csv`. The generated program reads `160.0` from the first row of `tables["deliveries.csv"]["route"]`. The original CSV stays unchanged.
+
+5. **Automatic datetime conversion with exceptions per column.**<a name="automatic-datetime-conversion-with-exceptions-per-column"></a>
+    1. The profiler identifies valid date columns.
+    2. After LLM code generation, inspect how each date column is used.
+    3. Apply the following rules inside read_table()..
+
+   | Generated code | How `read_table()` loads `25/12/2024` |
+   | --- | --- |
+   | `df['date'].str[:4]` or `df['date'].str[0:4]` | ISO string `"2024-12-25"` so the slice returns `"2024"` |
+   | `df['date'].str.contains(...)`, another string operation or `datetime.strptime(...)` | Original string `"25/12/2024"` |
+   | Everything else, including `df['date'].dt.year` | pandas datetime |
+
+   For example, one program can filter delivery dates with `.str.contains('11/2022')` and group shipment dates by `.dt.year`. The delivery dates stay as text and the shipment dates become datetimes. If the same column needs both a year slice and another string operation, the original text takes priority.
 
 ## Block 6 — Numeric validator
 
@@ -65,7 +105,15 @@ The function returns the `ExecResult` from `dsh.run_python()`. It includes the v
 - We check whether execution succeeded and raise an error with the executor's message if it failed.
 - We use `dsh.to_number()` to convert `RESULT` to a finite number. Values such as lists, booleans, and `NaN` raise an error.
 
-The function returns the validated number. When validation raises an error, `solve()` keeps the fallback answer of `0.0` for that task.
+The function returns the validated number. An execution or validation error makes the program eligible for a retry. A valid answer, including `0.0`, is final.
+
+### Block 6.1 — One retry with targeted feedback
+
+1. **Select failed programs.** If at least 5 seconds of working time remain, `Agent.solve()` takes the first three programs that raised an error, in task order. Empty replies and tasks answered by calculation rules are skipped.
+2. **Build the retry prompt.** [`build_retry_prompt()`](agent_core/prompts.py) keeps the original conversation and appends the recovered Python code as the assistant's reply. The next user message gives the failing line when available, a short exception and one hint based on the route and error. It asks for the complete corrected program in fewer than 12 lines, ending with a numeric `RESULT`.
+3. **Generate and check the correction.** Qwen generates the corrections in one batch at temperature zero, with up to 256 new tokens per reply. The agent reserves 2.5 seconds on the same clock to run and validate the corrections. Blocks 5 and 6 use the original files and CSV settings. If the retry fails or runs out of time, the answer stays at `0.0`.
+
+With `--model-log`, the original messages and reply stay in the log alongside `retry_messages` and `retry_reply`. A successful correction records `initial_error` and `result`. If the corrected program also fails, the log keeps both `error` and `retry_error`.
 
 ## Block 7 — Local evaluation
 

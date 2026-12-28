@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import re
+from datetime import datetime
 from pathlib import Path
 
 
@@ -46,6 +47,33 @@ def _detect_decimal_format(values: list[str]) -> str:
     if uses_point:
         return "point"
     return "not observed"
+
+
+def _detect_date_format(values: set[str], objective: str) -> str | None:
+    """Require one valid calendar format across all non-missing values."""
+    if not values:
+        return None
+    sample = next(iter(values))
+    if not re.fullmatch(r"(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})([ T]\d{2}:\d{2}(:\d{2})?)?", sample):
+        return None
+
+    fmt = "%Y-%m-%d"
+    if "/" in sample:
+        # A value like 03/04/2024 alone cannot tell us which part is the month.
+        day_first = bool(re.search(r"DD/MM/YYYY|day/month/year", objective, re.I))
+        month_first = bool(re.search(r"MM/DD/YYYY|month/day/year", objective, re.I))
+        if day_first == month_first:
+            return None
+        fmt = "%d/%m/%Y" if day_first else "%m/%d/%Y"
+    if len(sample) > 10:
+        fmt += sample[10] + ("%H:%M" if len(sample) == 16 else "%H:%M:%S")
+
+    try:
+        if all(datetime.strptime(value, fmt).strftime(fmt) == value for value in values):
+            return fmt
+    except ValueError:
+        return None
+    return None
 
 
 def _find_special_missing_rules(objective: str) -> list[str]:
@@ -159,7 +187,7 @@ def _apply_join_rule(objective: str, tables: dict, csv_settings: dict) -> str | 
 def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
     """Return the LLM's data card and the pandas settings for read_table().
 
-    The function follows eight steps:
+    The function follows nine steps:
 
     1. Find ``data_dictionary.csv`` and keep its content unchanged.
     2. Inspect every other attached CSV file.
@@ -169,6 +197,7 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
     6. Identify observed placeholders and missing-value rules from the objective.
     7. Match each rule to a column using the data dictionary.
     8. Check the requested join key normalization against both files.
+    9. Detect date formats after identifying missing values and join keys.
     """
     # Converts every path string into a Path object.
     paths = [Path(path) for path in file_paths]
@@ -192,7 +221,7 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
     declared = re.findall(r"""\bMissing values are written ['"]([^'"]+)['"](?=[.;]|$)""", objective, re.I)
     csv_settings = {}
     descriptions = {}
-    join_tables = {}
+    tables = {}
 
     # Iterate over all the data files in file_paths
     for path in data_paths:
@@ -207,13 +236,9 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
         rows = [row for row in rows if any(cell.strip() for cell in row)]
         columns = rows[0] if rows else []
         data_rows = rows[1:]
-        # Reuse the parsed rows for comparing columns across two well-formed files.
-        if (
-            len(data_paths) == 2
-            and len(set(columns)) == len(columns)
-            and all(len(row) == len(columns) for row in data_rows)
-        ):
-            join_tables[path.name] = dict(zip(columns, zip(*data_rows)))
+        # Reuse these columns for join-key and date checks without rereading the file.
+        if len(set(columns)) == len(columns) and all(len(row) == len(columns) for row in data_rows):
+            tables[path.name] = dict(zip(columns, zip(*data_rows)))
         # Detect each format once for both the data card and read_table().
         values = [cell.strip() for row in data_rows for cell in row]
         decimal_format = _detect_decimal_format(values)
@@ -288,7 +313,18 @@ def build_data_card(objective: str, file_paths: list[str]) -> tuple[str, dict]:
         sections.extend(["", "Data dictionary: not provided"])
 
     _apply_missing_rules(special_missing_rules, descriptions, csv_settings)
-    join_note = _apply_join_rule(objective, join_tables, csv_settings)
-    if join_note:
-        sections.extend(["", join_note])
+    if len(data_paths) == 2:
+        join_note = _apply_join_rule(objective, tables, csv_settings)
+        if join_note:
+            sections.extend(["", join_note])
+
+    for name, table in tables.items():
+        settings = csv_settings[name]
+        for column, cells in table.items():
+            if column == settings.get("join_key", {}).get("column"):
+                continue
+            observed = {cell.strip() for cell in cells}.difference(settings["na_values"][column])
+            fmt = _detect_date_format(observed, objective)
+            if fmt:
+                settings.setdefault("date_formats", {})[column] = fmt
     return "\n".join(sections), csv_settings
