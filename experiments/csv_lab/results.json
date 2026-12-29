@@ -1,0 +1,420 @@
+{
+  "model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+  "revision": "2e1fd397ee46e1388853d2af2c993145b0f1098a",
+  "device": "mps",
+  "train": {
+    "current": {
+      "default_zero_hits": 0,
+      "planning_errors": 0,
+      "generation_errors": 0,
+      "load_seconds": 5.291,
+      "mean_seconds": 23.634,
+      "max_seconds": 32.872,
+      "batch_seconds": [
+        24.571,
+        20.645,
+        17.232,
+        31.636,
+        25.674,
+        30.486,
+        32.872,
+        24.245,
+        26.12,
+        21.815,
+        29.037,
+        12.568,
+        24.972,
+        9.005
+      ]
+    },
+    "experiment": {
+      "default_zero_hits": 0,
+      "planning_errors": 0,
+      "generation_errors": 0,
+      "load_seconds": 5.291,
+      "mean_seconds": 7.87,
+      "max_seconds": 26.902,
+      "batch_seconds": [
+        2.469,
+        2.065,
+        11.685,
+        8.574,
+        5.3,
+        11.735,
+        14.221,
+        26.902,
+        8.537,
+        7.742,
+        2.086,
+        1.442,
+        1.848,
+        5.573
+      ]
+    },
+    "counts": {
+      "calc": {
+        "tasks": 40,
+        "current": 40,
+        "experiment": 40,
+        "gains": 0,
+        "losses": 0,
+        "requested": 0,
+        "accepted": 0,
+        "plan_correct": 0
+      },
+      "csv": {
+        "tasks": 68,
+        "current": 27,
+        "experiment": 60,
+        "gains": 34,
+        "losses": 1,
+        "requested": 54,
+        "accepted": 53,
+        "plan_correct": 53
+      },
+      "fit": {
+        "tasks": 21,
+        "current": 1,
+        "experiment": 20,
+        "gains": 20,
+        "losses": 1,
+        "requested": 21,
+        "accepted": 20,
+        "plan_correct": 20
+      },
+      "fit.linear": {
+        "tasks": 11,
+        "current": 0,
+        "experiment": 11,
+        "gains": 11,
+        "losses": 0,
+        "requested": 11,
+        "accepted": 11,
+        "plan_correct": 11
+      },
+      "fit.logistic": {
+        "tasks": 10,
+        "current": 1,
+        "experiment": 9,
+        "gains": 9,
+        "losses": 1,
+        "requested": 10,
+        "accepted": 9,
+        "plan_correct": 9
+      },
+      "overall": {
+        "tasks": 108,
+        "current": 67,
+        "experiment": 100,
+        "gains": 34,
+        "losses": 1,
+        "requested": 54,
+        "accepted": 53,
+        "plan_correct": 53
+      },
+      "table": {
+        "tasks": 47,
+        "current": 26,
+        "experiment": 40,
+        "gains": 14,
+        "losses": 0,
+        "requested": 33,
+        "accepted": 33,
+        "plan_correct": 33
+      },
+      "table.derive": {
+        "tasks": 7,
+        "current": 4,
+        "experiment": 6,
+        "gains": 2,
+        "losses": 0,
+        "requested": 5,
+        "accepted": 5,
+        "plan_correct": 5
+      },
+      "table.filter": {
+        "tasks": 7,
+        "current": 4,
+        "experiment": 4,
+        "gains": 0,
+        "losses": 0,
+        "requested": 2,
+        "accepted": 2,
+        "plan_correct": 2
+      },
+      "table.group": {
+        "tasks": 11,
+        "current": 7,
+        "experiment": 9,
+        "gains": 2,
+        "losses": 0,
+        "requested": 7,
+        "accepted": 7,
+        "plan_correct": 7
+      },
+      "table.join": {
+        "tasks": 11,
+        "current": 5,
+        "experiment": 10,
+        "gains": 5,
+        "losses": 0,
+        "requested": 10,
+        "accepted": 10,
+        "plan_correct": 10
+      },
+      "table.stat": {
+        "tasks": 11,
+        "current": 6,
+        "experiment": 11,
+        "gains": 5,
+        "losses": 0,
+        "requested": 9,
+        "accepted": 9,
+        "plan_correct": 9
+      }
+    }
+  },
+  "validation": {
+    "current": {
+      "default_zero_hits": 0,
+      "planning_errors": 0,
+      "generation_errors": 0,
+      "load_seconds": 5.291,
+      "mean_seconds": 24.109,
+      "max_seconds": 34.852,
+      "batch_seconds": [
+        26.572,
+        28.008,
+        34.852,
+        26.292,
+        4.82
+      ]
+    },
+    "experiment": {
+      "default_zero_hits": 0,
+      "planning_errors": 0,
+      "generation_errors": 0,
+      "load_seconds": 5.291,
+      "mean_seconds": 16.206,
+      "max_seconds": 29.871,
+      "batch_seconds": [
+        29.871,
+        8.38,
+        26.483,
+        12.458,
+        3.84
+      ]
+    },
+    "counts": {
+      "calc": {
+        "tasks": 12,
+        "current": 11,
+        "experiment": 11,
+        "gains": 0,
+        "losses": 0,
+        "requested": 0,
+        "accepted": 0,
+        "plan_correct": 0
+      },
+      "csv": {
+        "tasks": 24,
+        "current": 13,
+        "experiment": 19,
+        "gains": 6,
+        "losses": 0,
+        "requested": 17,
+        "accepted": 16,
+        "plan_correct": 16
+      },
+      "fit": {
+        "tasks": 7,
+        "current": 1,
+        "experiment": 6,
+        "gains": 5,
+        "losses": 0,
+        "requested": 7,
+        "accepted": 6,
+        "plan_correct": 6
+      },
+      "fit.linear": {
+        "tasks": 4,
+        "current": 0,
+        "experiment": 4,
+        "gains": 4,
+        "losses": 0,
+        "requested": 4,
+        "accepted": 4,
+        "plan_correct": 4
+      },
+      "fit.logistic": {
+        "tasks": 3,
+        "current": 1,
+        "experiment": 2,
+        "gains": 1,
+        "losses": 0,
+        "requested": 3,
+        "accepted": 2,
+        "plan_correct": 2
+      },
+      "overall": {
+        "tasks": 36,
+        "current": 24,
+        "experiment": 30,
+        "gains": 6,
+        "losses": 0,
+        "requested": 17,
+        "accepted": 16,
+        "plan_correct": 16
+      },
+      "table": {
+        "tasks": 17,
+        "current": 12,
+        "experiment": 13,
+        "gains": 1,
+        "losses": 0,
+        "requested": 10,
+        "accepted": 10,
+        "plan_correct": 10
+      },
+      "table.derive": {
+        "tasks": 3,
+        "current": 2,
+        "experiment": 2,
+        "gains": 0,
+        "losses": 0,
+        "requested": 2,
+        "accepted": 2,
+        "plan_correct": 2
+      },
+      "table.filter": {
+        "tasks": 3,
+        "current": 2,
+        "experiment": 2,
+        "gains": 0,
+        "losses": 0,
+        "requested": 1,
+        "accepted": 1,
+        "plan_correct": 1
+      },
+      "table.group": {
+        "tasks": 3,
+        "current": 2,
+        "experiment": 2,
+        "gains": 0,
+        "losses": 0,
+        "requested": 2,
+        "accepted": 2,
+        "plan_correct": 2
+      },
+      "table.join": {
+        "tasks": 4,
+        "current": 3,
+        "experiment": 4,
+        "gains": 1,
+        "losses": 0,
+        "requested": 3,
+        "accepted": 3,
+        "plan_correct": 3
+      },
+      "table.stat": {
+        "tasks": 4,
+        "current": 3,
+        "experiment": 3,
+        "gains": 0,
+        "losses": 0,
+        "requested": 2,
+        "accepted": 2,
+        "plan_correct": 2
+      }
+    }
+  },
+  "development_probes": {
+    "aligned-literal": {
+      "model": "literal",
+      "shuffled": false,
+      "selection_seconds": 0.002,
+      "table": {
+        "tasks": 33,
+        "accepted": 28,
+        "correct": 28
+      },
+      "fit": {
+        "tasks": 21,
+        "accepted": 16,
+        "correct": 16
+      }
+    },
+    "aligned-small": {
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "device": "mps",
+      "load_seconds": 4.054810000001453,
+      "shuffled": false,
+      "selection_seconds": 5.575,
+      "table": {
+        "tasks": 33,
+        "accepted": 6,
+        "correct": 6
+      },
+      "fit": {
+        "tasks": 21,
+        "accepted": 8,
+        "correct": 8
+      }
+    },
+    "aligned-coder": {
+      "model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "revision": "2e1fd397ee46e1388853d2af2c993145b0f1098a",
+      "device": "mps",
+      "load_seconds": 5.29119874999742,
+      "shuffled": false,
+      "selection_seconds": 14.121,
+      "table": {
+        "tasks": 33,
+        "accepted": 33,
+        "correct": 33
+      },
+      "fit": {
+        "tasks": 21,
+        "accepted": 20,
+        "correct": 20
+      }
+    },
+    "shuffled-coder": {
+      "model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "revision": "2e1fd397ee46e1388853d2af2c993145b0f1098a",
+      "device": "mps",
+      "load_seconds": 5.29119874999742,
+      "shuffled": true,
+      "selection_seconds": 16.963,
+      "table": {
+        "tasks": 33,
+        "accepted": 31,
+        "correct": 31
+      },
+      "fit": {
+        "tasks": 21,
+        "accepted": 16,
+        "correct": 16
+      }
+    }
+  },
+  "sources": {
+    "agent.py": "68c01a0a88ffa7efae6a3ef22e6ae7b74be3f1c8d4e2e74cf4883f4fe2d10936",
+    "evaluate_dev.py": "93b0349cd1e058adcd2de7d151b4512e03d820b954c3c9b690036bf6b6713aa5",
+    "dsh.py": "1bd0697124aa07d7a242259261303a750e6ec7460bf8d374f1e23344d8302798",
+    "agent_core/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "agent_core/calculation_rules.py": "f49dfe16e81ec708a0771764ab7b5d2c6e438c327b0346c3754769a6c80f0e03",
+    "agent_core/config.py": "889f002222030af264948bf657f37f16905cdb762f8caa6515f3ab0f2f390fda",
+    "agent_core/csv_helpers.py": "110d4ac33b71300d34bf3f1b483a3328f052fa5f5a3a09e4108178c00c7107de",
+    "agent_core/executor.py": "e22e9f73344fbd88ba317425ac9e40bea7956503f7a1014235cd7e966fdf0de6",
+    "agent_core/profiler.py": "2356c0ac0a484edae3cf57456ff8f50e5b1d3c8a856a7650a2e99114cbfbd510",
+    "agent_core/prompts.py": "df79486c6bd359052a298aabb8ef01d901704f964043adbc7cc34391ffd147e1",
+    "agent_core/validation.py": "43fefe938f18f6e0488ae2eb6cd7fc90bf6465a1a4f851ecb4cdf66d7def20b2",
+    "experiments/csv_lab/split-manifest.json": "4f6f113fcf0c9fa8a94161300ca64f40f095e3a521883885c4a4d8aefe14ffdf",
+    "experiments/csv_lab/candidate.py": "71caa558de0ef0099f7f686ecce3eb8fa19d7c87a3b57982108c05c614e83a84",
+    "experiments/csv_lab/fit.py": "f5df915ba52f754d923c5b9d8002e9f077e10268c3021f730d978c9faa6ffa49",
+    "experiments/csv_lab/table.py": "e422b587b18a0c797fa1ac0bc25a686735747ee40ea8f422a57abdb7fb47560c",
+    "experiments/csv_lab/bindings.py": "e49aaca72c0866f8789ae681d98227fcc815daae9d0e0d4e23e25850088b6214"
+  }
+}

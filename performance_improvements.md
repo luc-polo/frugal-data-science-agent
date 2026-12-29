@@ -50,7 +50,7 @@ Each row after the original agent adds one feature. All runs used Qwen2.5-Coder-
 | + Output recovery | 9/12 | 4/17 | 1/7 | 14/36 (38.9%) | 13.58 s |
 | + Schema-aware CSV helpers | 9/12 | 9/17 | 1/7 | 19/36 (52.8%) | 18.68 s |
 | + Deterministic calculation rules | 11/12 | 9/17 | 1/7 | 21/36 (58.3%) | 17.18 s |
-| + One retry with targeted feedback **(current agent)** | 11/12 | 12/17 | 1/7 | **24/36 (66.7%)** | **23.86 s** |
+| + One retry with targeted feedback | 11/12 | 12/17 | 1/7 | **24/36 (66.7%)** | **23.86 s** |
 
 An answer counts as correct when it falls within the task's numerical tolerance. Mean batch time averages five `solve()` calls, four with eight tasks and one with four. It excludes model loading.
 
@@ -61,3 +61,17 @@ An answer counts as correct when it falls within the task's numerical tolerance.
 5. **Deterministic calculation rules.** We tested hand-written Python rules for tasks without attached files. Each rule matches a pattern in the question, extracts numbers or dates, and applies a formula. For example, “What is 15% of 80?” returns `12`. The rules cover arithmetic, list statistics, dates, combinations, percentages, compound interest, and expected payouts. The LLM handles unmatched questions.
 
 6. **One retry with targeted feedback.** When a program fails to run or produce a valid `RESULT`, the agent asks Qwen to correct it. The [retry prompt](agent_core/prompts.py) includes the original prompt, the failed code, the error message (exception retrieved in the traceback using regex), the failing line when available (retrieved in the traceback using regex) and one hint (generated with if else rules based on the error type). With at least five seconds of usable time left, the agent retries up to three programs per batch, once each.
+
+## Follow-up on deterministic calculations
+
+The [expanded rules](agent_core/calculation_rules.py) solved **40/40 training calculations** directly, up from 34/40 at commit `7630479`. The six additional answers came from payroll with a one-off bonus (3), a two-variable linear system (1), a unit conversion (1) and conditional probability (1). The rules also accept more arithmetic, percentage and statistics formats.
+
+We froze the code and ran the 12 calculation tasks from the existing experiment validation split once, in manifest order, in batches of eight and four. We used the split from `bdaff02:experiments/retry_lab/split-manifest.json` and the per-task tolerance check in [evaluate_dev.py](evaluate_dev.py). The separate 36-task local holdout remains unused.
+
+| Validation route | Tasks | Correct |
+| --- | ---: | ---: |
+| Deterministic rules | 7 | 7 |
+| Model fallback | 5 | 4 |
+| **Combined** | **12** | **11 (91.7%)** |
+
+The combined score matched the earlier 11/12 from mixed batches. The rules covered 58.3% of validation calculations. They solved two arithmetic questions, two statistics questions and one each on percentages, integers and dates. None of the four new rule families matched a validation question. One model task returned the default zero. The two calculation-only batches took 29.57 s and 5.53 s on the Mac GPU, excluding model loading.

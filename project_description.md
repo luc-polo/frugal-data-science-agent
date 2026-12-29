@@ -13,10 +13,12 @@ It keeps a safety margin within the 40-second limit and reserves time for execut
 [`solve_rule()`](agent_core/calculation_rules.py) solves common maths questions without asking the model to write Python. For example, “What is 15% of 80?” gives `15 × 80 / 100 = 12`.
 
 1. For a task without files, regular expressions identify the operation and extract numbers, dates and any requested decimal precision.
-2. The matching rule computes the answer using Python or the harness calculator. The seven groups cover arithmetic, statistics, dates, integer operations and combinations, compound interest, percentages, and expected payouts.
+2. The matching rule computes the answer using Python or the harness calculator. The rules cover arithmetic, statistics, dates, integer operations and combinations, compound interest, percentages, expected payouts, conditional probability, payroll, two-variable linear systems and unit conversions.
 3. If the result is finite, the agent applies any requested rounding and stores the answer. If no rule matches, the calculation fails, or the task has files, the agent continues to the router.
 
 With `--model-log`, direct answers record `stage="rules"`, the rule name and the numeric result. Their prompt and reply are empty because the model was skipped.
+
+The payroll rule adds the one-off bonus once per employee. The conversion rule uses the rate given in the question and checks the direction using both units. The linear solver uses exact fractions and requires a unique solution. For a test result, the probability rule uses the base rate, detection rate and false-positive rate to compute the probability of the condition given that result. An impossible observation or a mismatch between the condition and the question sends the task to the model.
 
 ## Block 1 - Router
 

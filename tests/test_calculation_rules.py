@@ -27,6 +27,51 @@ class CalculationRuleTests(unittest.TestCase):
         self.assertIsNone(solve_rule("Compute 1 / 0.", []))
         self.assertIsNone(solve_rule("Compute 1e500.", []))
 
+    def test_expression_and_statistics_variants(self):
+        examples = [
+            ("Compute sqrt(81) + log10(100) − exp(0).", 10),
+            ("Compute 16 raised to the power of 3/2.", 64),
+            ("Evaluate the natural logarithm of 2, rounded to 3 decimals.", 0.693),
+            ("Find the median of [2,3,7].", 3),
+            ("What is the mean of 10, 20, and 30, rounded to 2 decimal places?", 20),
+            ("The numbers are 1, 2,3. What is the mean?", 2),
+            ("What is the maximum of -2, -1, -8?", -1),
+            ("The values are 1, 2 and 3. What is the standard deviation (divide by n - 1)?", 1),
+            ("Find the variance of 1, 2, 3 (divide by n). Round to 2 decimals.", 0.67),
+        ]
+        for objective, answer in examples:
+            with self.subTest(objective=objective):
+                self.assertEqual(solve_rule(objective, [])[0], answer)
+
+    def test_percentage_and_interest_variants(self):
+        examples = [
+            ("What percentage of 60 is 15?", 25),
+            ("What is the percentage change from 50 to 40?", -20),
+            ("It costs 1,200 euros after a 20% discount. Find the original price.", 1500),
+            ("100 euros at 10% compound interest per year. How much interest after 2 years?", 21),
+            ("100 euros at 10% compound interest per year with the interest earned reinvested. "
+             "What is the balance after 2 years?", 121),
+        ]
+        for objective, answer in examples:
+            with self.subTest(objective=objective):
+                self.assertAlmostEqual(solve_rule(objective, [])[0], answer)
+
+    def test_ambiguous_or_unsupported_calculations_fall_back(self):
+        for objective in (
+            "The values are 1, 2 and 3. What is the population variance (divide by n-1)?",
+            "The values are 2, 4, missing, 9. What is the mean?",
+            "The values are 1, 3, 5, 11/2. What is the median?",
+            "Count the numbers above 1 and below 3 in this list: 0, 1, 2, 3, 4.",
+            "100 euros at 10% compound interest per year, compounded monthly. "
+            "What is the balance after 2 years?",
+            "You win 10 euros with probability 50% and lose 5 euros with probability 50%. "
+            "What is the expected gain?",
+            "Compute sqrt(-1).",
+            "Compute 2**10000.",
+        ):
+            with self.subTest(objective=objective):
+                self.assertIsNone(solve_rule(objective, []))
+
     @patch("agent.load_llm")
     def test_only_rules_without_logging(self, load_llm):
         agent = Agent()

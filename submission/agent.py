@@ -2,7 +2,8 @@
 
 Upload this file alone as agent.py. It includes the DS-Harness helpers and
 loads Qwen2.5-Coder-1.5B-Instruct from the platform cache. The agent applies
-calculation rules, prepares CSV tables and retries failed programs once.
+calculation rules, checks column selections for tables and regression,
+and retries failed programs once.
 """
 
 import ast
@@ -22,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -1005,17 +1007,18 @@ def validate_result(result: ExecResult) -> float:
 
 # Deterministic calculation rules (agent_core/calculation_rules.py)
 
-_NUM = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
-_LIST = rf"{_NUM}(?:\s*,\s+{_NUM})+(?:\s*,?\s+and\s+{_NUM})?"
+_DECIMAL = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_NUM = rf"[+-]?{_DECIMAL}(?:e[+-]?[0-9]+)?"
+_LIST = rf"(?<![\w.]){_NUM}(?: *, *{_NUM})+(?:,? and {_NUM})?(?!\w)"
 _DATE = (
     r"(?:\d{4}-\d{2}-\d{2}|\d{1,2} [a-z]+ \d{4}|"
     r"[a-z]+ \d{1,2},? \d{4})"
 )
 _CURRENCY = r"(?:euros?|dollars?|pounds?|eur|usd|gbp)"
 _PRECISION = re.compile(
-    r"\s*(?:round (?:(?:your|the) answer )?to|"
+    r"(?:,? |(?<=[.!?]))(?:round(?:ed)? (?:(?:your|the) answer )?to|"
     r"give (?:the answer )?rounded to|report (?:it|the answer) with)"
-    r" (\d+) decimals?(?: places?)?\.?$"
+    r" (\d+) decimals?(?: places?)?[.?!]?$"
 )
 _INTEGER = re.compile(
     r"\s*(?:give a whole number|the answer is an integer|"
@@ -1031,15 +1034,18 @@ def _arithmetic(text: str) -> float | None:
         return None
 
     expression = match[1]
-    special = re.fullmatch(rf"the base[- ](\d+) logarithm of ({_NUM})", expression)
+    special = re.fullmatch(rf"(?:the )?base[- ](\d+) logarithm of ({_NUM})", expression)
     if special:
         return math.log(float(special[2]), int(special[1]))
-    special = re.fullmatch(rf"the (square|cube) root of ({_NUM})", expression)
+    special = re.fullmatch(rf"(?:the )?natural logarithm of ({_NUM})", expression)
+    if special:
+        return math.log(float(special[1]))
+    special = re.fullmatch(rf"(?:the )?(square|cube) root of ({_NUM})", expression)
     if special:
         value = float(special[2])
         return math.sqrt(value) if special[1] == "square" else math.cbrt(value)
     special = re.fullmatch(
-        rf"({_NUM}) raised to the power ({_NUM})(?:\s*/\s*({_NUM}))?", expression
+        rf"({_NUM}) raised to the power (?:of )?({_NUM})(?:\s*/\s*({_NUM}))?", expression
     )
     if special:
         denominator = float(special[3]) if special[3] else 1.0
@@ -1053,7 +1059,7 @@ def _arithmetic(text: str) -> float | None:
     if (
         len(expression) <= 120
         and expression.count("**") <= 1
-        and re.fullmatch(r"[0-9.e+\-*/×÷() ]+", expression)
+        and re.fullmatch(r"(?:[0-9.e+\-*/×÷() ]|pi|sqrt|log|exp|abs)+", expression)
     ):
         return calculator(expression)
     return None
@@ -1061,35 +1067,50 @@ def _arithmetic(text: str) -> float | None:
 
 def _statistics(text: str) -> float | None:
     question = re.split(r"(?<=[.!?])\s+", text)[-1]
+    lists = re.findall(_LIST, text)
+    if len(lists) == 1:
+        # Keep the query separate from its data, including inline lists.
+        question = question.replace(lists[0], "#").replace("[#]", "#")
     summary = re.fullmatch(
         r"(?:what is|compute|calculate|find) (?:(?:the|their) )?(.+?)"
-        r"(?: \(divide by (?:n|n-1)\))?", question
+        r"(?: (?:of|for) #)?(?: \(divide by (n(?: *- *1)?)\))?", question
     )
     measure = summary[1] if summary else None
+    if summary and summary[2]:
+        kind = "sample" if "-" in summary[2] else "population"
+        if measure in {"variance", "standard deviation"}:
+            measure = f"{kind} {measure}"
+        elif not measure.startswith(kind + " "):
+            return None
     if measure in {"weighted mean", "weighted average", "weighted mean of the marks"}:
         pairs = re.findall(
             rf"({_NUM})\s+in [^,()]+\((?:coefficient|weight) ({_NUM})\)", text
         )
-        if len(pairs) >= 2:
+        if len(pairs) >= 2 and len(pairs) == text.count("("):
             values, weights = zip(*((float(x), float(w)) for x, w in pairs))
             return statistics.fmean(values, weights)
 
-    lists = re.findall(_LIST, text)
-    if len(lists) != 1:
+    # A mixed-format list can yield a plausible but incomplete sequence.
+    if len(lists) != 1 or re.search(r"\d,\d{3}\b", lists[0]):
+        return None
+    if re.search(r"\d */ *\d|\b(?:missing|nan|n/a|null)\b", text):
         return None
     values = [float(value) for value in re.findall(_NUM, lists[0])]
-    compare = re.search(
+    comparisons = re.findall(
         rf"\b(greater than or equal to|less than or equal to|at least|at most|"
         rf"above|below|greater than|less than|equal to) ({_NUM})", question
     )
-    if compare and re.search(r"\b(how many|count)\b", question):
+    if len(comparisons) == 1 and re.search(r"\b(how many|count)\b", question):
+        comparator, threshold = comparisons[0]
+        if re.search(r"\b(?:not|except|excluding)\b", question):
+            return None
         compare_func = {
             "greater than or equal to": operator.ge, "at least": operator.ge,
             "less than or equal to": operator.le, "at most": operator.le,
             "above": operator.gt, "greater than": operator.gt,
             "below": operator.lt, "less than": operator.lt, "equal to": operator.eq,
-        }[compare[1]]
-        return sum(compare_func(value, float(compare[2])) for value in values)
+        }[comparator]
+        return sum(compare_func(value, float(threshold)) for value in values)
     for description, operation in (
         ("population standard deviation", statistics.pstdev),
         ("sample standard deviation", statistics.stdev),
@@ -1097,6 +1118,8 @@ def _statistics(text: str) -> float | None:
         ("sample variance", statistics.variance),
         ("geometric mean", statistics.geometric_mean),
         ("median", statistics.median),
+        ("minimum", min),
+        ("maximum", max),
         ("total", math.fsum),
         ("sum", math.fsum),
         ("range", lambda seq: max(seq) - min(seq)),
@@ -1167,6 +1190,8 @@ def _integers(text: str) -> float | None:
 def _growth(text: str) -> float | None:
     if not re.search(r"\b(?:compound interest|interest reinvested)\b", text):
         return None
+    if text.count("%") != 1 or re.search(r"\b(?:monthly|quarterly|daily|semi[- ]?annually)\b", text):
+        return None
     amounts = [float(value) for value in re.findall(rf"({_NUM}) {_CURRENCY}\b", text)]
     rate = re.search(rf"({_NUM})% (?:compound interest )?per year", text)
     if not amounts or not rate:
@@ -1174,7 +1199,10 @@ def _growth(text: str) -> float | None:
     factor = 1 + float(rate[1]) / 100
     years = re.search(r"\bafter (\d+) years?\b", text)
     if len(amounts) == 1 and years and 0 < factor:
-        return amounts[0] * factor ** int(years[1])
+        balance = amounts[0] * factor ** int(years[1])
+        if re.search(r"\b(?:how much|what (?:is|was)(?: the)?)(?: total)? interest\b", text):
+            return balance - amounts[0]
+        return balance
     if (
         len(amounts) == 2
         and "how many full years" in text
@@ -1198,9 +1226,9 @@ def _percentages(text: str) -> float | None:
             return float(match[1]) / (1 + float(match[2]) / 100)
     if "original price" in text:
         match = re.search(
-            rf"({_NUM}) {_CURRENCY} (?:once|after) an? ({_NUM})% (increase|decrease)", text
+            rf"({_NUM}) {_CURRENCY} (?:once|after) an? ({_NUM})% (increase|decrease|discount)", text
         )
-        if match:
+        if match and text.count("%") == 1:
             change = float(match[2]) / 100
             return float(match[1]) / (1 + change if match[3] == "increase" else 1 - change)
     if "overall percentage change" in text:
@@ -1215,14 +1243,24 @@ def _percentages(text: str) -> float | None:
                     for direction, rate in changes
                 ) - 1
             )
-    match = re.fullmatch(rf"(?:what is|compute|calculate) ({_NUM})% of ({_NUM})", text)
+    match = re.fullmatch(rf"(?:what is|compute|calculate) ({_NUM})(?:%| percent) of ({_NUM})", text)
     if match:
         return float(match[1]) * float(match[2]) / 100
+    match = re.fullmatch(rf"what percent(?:age)? of ({_NUM}) is ({_NUM})", text)
+    if match:
+        return 100 * float(match[2]) / float(match[1])
+    match = re.fullmatch(
+        rf"(?:what is|compute|calculate) the percentage change from ({_NUM}) to ({_NUM})", text
+    )
+    if match and float(match[1]) > 0:
+        return 100 * (float(match[2]) / float(match[1]) - 1)
     return None
 
 
 def _expected_value(text: str) -> float | None:
     if not re.search(r"\bexpected (?:gain|payout|value|return)\b", text):
+        return None
+    if re.search(r"\b(?:lose|loses|losing|loss|costs?|fee|penalty)\b", text):
         return None
     pairs = re.findall(rf"({_NUM}) {_CURRENCY} with probability ({_NUM})%", text)
     currency_amounts = re.findall(rf"{_NUM} {_CURRENCY}\b", text)
@@ -1233,8 +1271,122 @@ def _expected_value(text: str) -> float | None:
     return None
 
 
+def _conditional_probability(text: str) -> float | None:
+    """Apply Bayes' rule when the question asks about the original condition."""
+    match = re.fullmatch(
+        rf"(?P<prior>{_NUM})% of (?P<group>\w+) have (?P<condition>[^.?!]+)\. "
+        rf"(?:a|the) test detects it in (?P<hit>{_NUM})% of (?:the )?(?P=group) that have it,? "
+        rf"and (?:wrongly|incorrectly|falsely) flags (?P<false_alarm>{_NUM})% of "
+        r"(?:the )?(?P=group) that do not\. (?:an?|one) \w+ tests (?P<result>positive|negative)\. "
+        r"what is the probability(?:,? in percent,?| \(in %\)) that it "
+        r"(?:really |actually )?has (?P=condition)",
+        text,
+    )
+    if not match:
+        return None
+    prior, hit, false_alarm = (float(match[key]) / 100 for key in ("prior", "hit", "false_alarm"))
+    if not all(0 <= p <= 1 for p in (prior, hit, false_alarm)):
+        return None
+    if match["result"] == "negative":
+        hit, false_alarm = 1 - hit, 1 - false_alarm
+    joint = prior * hit
+    evidence = joint + (1 - prior) * false_alarm
+    return 100 * joint / evidence if evidence else None
+
+
+def _payroll(text: str) -> float | None:
+    """A one-off bonus is paid per employee, outside the weekly multiplier."""
+    match = re.fullmatch(
+        r"(?:[\w ]+ (?:employs|has) )?(?P<count>\d+) (?:people|employees|workers),? each (?:works?|working) "
+        rf"(?P<hours>{_NUM}) hours? (?:a|per) week at (?P<rate>{_NUM}) (?P<currency>{_CURRENCY}) "
+        r"(?:an|per) hour\. (?:\d+ of them (?:walk|cycle|drive|commute) [a-z ]+\. )?"
+        r"(?:over|for) (?P<weeks>\d+) weeks?, each (?:employee|worker) (?:also )?(?:receives|gets) a "
+        rf"one[- ](?:off|time) bonus of (?P<bonus>{_NUM}) (?P=currency)\. "
+        r"what is the total (?:paid out|payroll)(?: (?:over|for) (?:the )?(?P=weeks) weeks?)?"
+        r"(?:,? in (?P=currency))?",
+        text,
+    )
+    if not match:
+        return None
+    weekly_pay = float(match["hours"]) * float(match["rate"])
+    return int(match["count"]) * (weekly_pay * int(match["weeks"]) + float(match["bonus"]))
+
+
+def _linear_system(text: str) -> float | None:
+    """Solve two linear equations, allowing signed or implicit coefficients."""
+    system = re.fullmatch(
+        r"solve (?:the system:? )?([^,;]+?)(?: and |[,;] )([^,;]+)\. "
+        r"(?:what is|find) (?:the value of )?([a-z])",
+        text,
+    )
+    if not system:
+        return None
+
+    equations = []
+    for equation in system[1], system[2]:
+        terms = re.fullmatch(
+            rf"([+-]?{_DECIMAL}?)([a-z])([+-]{_DECIMAL}?)([a-z])=([+-]?{_DECIMAL})",
+            equation.replace(" ", ""),
+        )
+        if not terms or terms[2] == terms[4]:
+            return None
+        coefficients = {}
+        for number, name in ((terms[1], terms[2]), (terms[3], terms[4])):
+            coefficients[name] = Fraction(number + "1" if number in ("", "-", "+") else number)
+        equations.append((coefficients, Fraction(terms[5])))
+
+    (first, c), (second, f) = equations
+    target = system[3]
+    if first.keys() != second.keys() or target not in first:
+        return None
+    (other,) = first.keys() - {target}
+    determinant = first[target] * second[other] - second[target] * first[other]
+    if not determinant:
+        return None
+    return float((c * second[other] - f * first[other]) / determinant)
+
+
+_UNIT_NAMES = {
+    alias: group.split()[0]
+    for group in (
+        "ft foot feet", "in inch inches", "yd yard yards", "mi mile miles",
+        "m meter meters metre metres", "km kilometer kilometers kilometre kilometres",
+        "cm centimeter centimeters centimetre centimetres",
+        "mm millimeter millimeters millimetre millimetres",
+        "kg kilogram kilograms", "g gram grams", "lb lbs pound pounds", "oz ounce ounces",
+        "l litre litres liter liters", "ml millilitre millilitres milliliter milliliters",
+        "gal gallon gallons", "h hour hours", "min minute minutes", "s second seconds",
+    )
+    for alias in group.split()
+}
+
+
+def _conversion(text: str) -> float | None:
+    """Use the supplied equality in either direction, without assuming a rate."""
+    quantity = rf"({_NUM}) ([a-z]+)"
+    parts = re.split(r"[.,] (?:using |given )?| (?:using|given) ", text.removeprefix("given "))
+    if len(parts) != 2:
+        return None
+    premise, request = parts if parts[1].startswith("convert ") else reversed(parts)
+    rate = re.fullmatch(rf"{quantity} (?:=|equals) {quantity}", premise)
+    query = re.fullmatch(rf"convert {quantity} (?:to|into) ([a-z]+)", request)
+    if not rate or not query:
+        return None
+    left, right = _UNIT_NAMES.get(rate[2]), _UNIT_NAMES.get(rate[4])
+    source, target = _UNIT_NAMES.get(query[2]), _UNIT_NAMES.get(query[3])
+    a, b, amount = float(rate[1]), float(rate[3]), float(query[1])
+    if not left or not right or left == right or not (0 < a < math.inf and 0 < b < math.inf):
+        return None
+    if (source, target) == (left, right):
+        return amount * b / a
+    if (source, target) == (right, left):
+        return amount * a / b
+    return None
+
+
 _RULES = (
     _arithmetic, _statistics, _dates, _integers, _growth, _percentages, _expected_value,
+    _conditional_probability, _payroll, _linear_system, _conversion,
 )
 
 
@@ -1243,6 +1395,12 @@ def solve_rule(objective: str, file_paths: list[str]) -> tuple[float, str] | Non
     if file_paths or not objective or len(objective) > 2000:
         return None
     text = " ".join(objective.lower().replace("−", "-").split())
+    # A comma in a currency amount separates thousands. Keep list separators intact.
+    text = re.sub(
+        rf"(?<![\d.,])\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?(?= {_CURRENCY}\b)",
+        lambda amount: amount[0].replace(",", ""),
+        text,
+    )
     precision = _PRECISION.search(text)
     text = _PRECISION.sub("", _INTEGER.sub("", text)).rstrip(".?!")
 
@@ -1255,6 +1413,881 @@ def solve_rule(objective: str, file_paths: list[str]) -> tuple[float, str] | Non
         except (ArithmeticError, ValueError, TypeError):
             continue
     return None
+
+
+# Check model-selected column names against the CSV dictionary
+
+IDENTIFIER = re.compile(r"\b(?:identifier|id)\b|^[\w ]+ number$", re.I)
+_FENCE = re.compile(r"\s*```(?:json|python)?\s*(.*?)\s*```\s*", re.I | re.S)
+
+
+def _column_words(text):
+    return set(re.findall(r"\w+", text.lower())) - {
+        "a", "an", "the", "of", "for", "on", "in", "to", "number", "and",
+    }
+
+
+def _column_matches(label, columns):
+    """Best literal matches. Ties and synonyms are left to the LLM."""
+    terms = _column_words(label)
+    scores = {key: len(terms & _column_words(desc)) for key, desc in columns.items()}
+    best = max(scores.values(), default=0)
+    return [key for key, score in scores.items() if score and score == best]
+
+
+def parse_columns(reply, columns, count):
+    """Accept only a complete array of distinct, schema-checked column names."""
+    if not isinstance(reply, str):
+        return None
+    fenced = _FENCE.fullmatch(reply)
+    try:
+        keys = json.loads(fenced[1] if fenced else reply)
+    except ValueError:
+        return None
+    if not isinstance(keys, list) or len(keys) != count:
+        return None
+    for i, key in enumerate(keys):
+        if not isinstance(key, str):
+            return None
+        if key not in columns:
+            same = [c for c in columns if c.casefold() == key.casefold()]
+            if len(same) != 1:
+                return None
+            keys[i] = same[0]
+    return keys if len(set(keys)) == count else None
+
+
+def column_messages(labels, columns):
+    schema = "\n".join(f"{key}: {desc}" for key, desc in columns.items())
+    return [
+        {"role": "system", "content": (
+            "Match each requested field to the exact case-sensitive column name in the schema. "
+            "Return only a JSON array of column names in the requested order."
+        )},
+        {"role": "user", "content": (
+            f"Schema (name: description)\n{schema}\n\n"
+            f"Requested fields: {json.dumps(labels)}\n"
+            f"Return exactly {len(labels)} column names."
+        )},
+    ]
+
+
+# Basic aggregations, filters and joins
+
+_AGG = {"average": "mean()", "mean": "mean()", "total": "sum()", "sum": "sum()",
+        "median": "median()", "maximum": "max()", "minimum": "min()",
+        "largest": "max()", "smallest": "min()"}
+_COMPARISONS = {"at least": ">=", "at most": "<=", "strictly less than": "<",
+                "strictly greater than": ">", "greater than": ">", "less than": "<"}
+_GROUP = {"largest": "v.max()", "smallest": "v.min()",
+          "difference between the largest and the smallest": "v.max() - v.min()"}
+_NAME = r"[\w -]+?"
+# One population, optionally related to a lookup table. Never swallow a
+# second condition as part of the population name or unit.
+_POPULATION = r"(?:all |the )?[\w-]+(?: (?:that )?belong to (?:a |an |the )?[\w-]+)?"
+
+
+@dataclass
+class TableRequest:
+    fields: dict[str, str]
+    columns: dict[str, tuple[str, str]]
+    settings: dict
+    lines: list[str]
+
+    @property
+    def labels(self):
+        return list(self.fields.values())
+
+    @property
+    def schema(self):
+        return {key: desc for key, (_, desc) in self.columns.items()}
+
+    @property
+    def messages(self):
+        return column_messages(self.labels, self.schema)
+
+    def program(self, reply):
+        keys = parse_columns(reply, self.columns, len(self.fields))
+        if keys is None:
+            return None
+        bindings = dict(zip(self.fields, keys))
+        for role, name in bindings.items():
+            label = self.fields[role].casefold()
+            owner, desc = self.columns[name]
+            # A normalized key is already used by the join. It can share
+            # words with the attribute we need from the lookup table.
+            join_key = self.settings[owner].get("join_key", {}).get("column")
+            if name == join_key:
+                return None
+            local = {k: d for k, (f, d) in self.columns.items() if f == owner and k != join_key}
+            exact = [k for k, (_, d) in self.columns.items() if d.casefold() == label]
+            if len(exact) > 1:
+                return None
+            match = exact or _column_matches(label, local)
+            if (match and name not in match) or IDENTIFIER.search(desc):
+                return None
+            if " per " in label and " per " not in desc.casefold():
+                return None
+        if len(self.settings) == 1:
+            filename, = self.settings
+            start = [f"df = tables[{filename!r}]"]
+        else:
+            # Put the dimension on the right, independent of input file order.
+            lookup = self.columns[bindings["condition"]][0]
+            primary, = self.settings.keys() - {lookup}
+            if "measure" in bindings and self.columns[bindings["measure"]][0] != primary:
+                return None
+            left, right = (self.settings[f]["join_key"]["column"] for f in (primary, lookup))
+            start = [
+                f"df = tables[{primary!r}].merge(tables[{lookup!r}], left_on={left!r}, "
+                f"right_on={right!r}, how='inner', validate='many_to_one')",
+                f"if len(df) != len(tables[{primary!r}]): raise ValueError('Unmatched join keys')",
+            ]
+        # Only schema keys appear in the runner, quoted as literals. No model code.
+        return "\n".join(start + [f"{k} = {v!r}" for k, v in bindings.items()] + self.lines)
+
+
+def _condition(population, fields):
+    if re.fullmatch(_POPULATION, population, re.I):
+        return []
+    numeric = re.fullmatch(
+        rf"{_POPULATION} with (?:an? |the )?({_NAME})(?: of)? "
+        rf"({'|'.join(_COMPARISONS)}) (-?\d+(?:\.\d+)?)(?: [a-z%²°/-]+){{0,3}}", population, re.I)
+    category = re.fullmatch(rf"""{_POPULATION} whose ({_NAME}) is ['"]([^'"]+)['"]""", population, re.I)
+    if numeric and not re.search(r"\b(?:and|or|except|before|after|in|from|during)\b", population, re.I):
+        fields["condition"] = numeric[1]
+        comparison = f"{_COMPARISONS[numeric[2].lower()]} {float(numeric[3])!r}"
+    elif category:
+        fields["condition"] = category[1]
+        comparison = f"== {category[2]!r}"
+    else:
+        return None
+    return [f"df = df[df[condition] {comparison}]"]
+
+
+def _parse(question, context):
+    """Recognize complete operations only. Unrecognized clauses defer to codegen."""
+    fields = {}
+    question = re.sub(r" \(in [^()]+\)$", "", question, flags=re.I)
+    group = re.fullmatch(r"what is the (.+?) of these values", question, re.I)
+    if group and group[1].lower() in _GROUP:
+        by = re.search(rf"\bcompute the (\w+) ({_NAME}) for each (year of the )?({_NAME})\.", context, re.I)
+        if not by or by[1].lower() not in {*_AGG, "number"}:
+            return None
+        group_key = "df[group].dt.year" if by[3] else "df[group]"
+        if by[1].lower() == "number":
+            if not re.fullmatch(r"of [\w-]+", by[2], re.I):
+                return None
+            reduce = ".size()"
+        else:
+            fields["measure"] = by[2]
+            reduce = f"[measure].{_AGG[by[1].lower()]}"
+        fields["group"] = by[4]
+        where = re.findall(r"\bconsider only (.+?)\.(?: |$)", context, re.I)
+        if len(where) > 1:
+            return None
+        lines = _condition(where[0], fields) if where else []
+        if lines is None:
+            return None
+        return fields, lines + [
+            f"v = df.groupby({group_key}){reduce}",
+            f"RESULT = {_GROUP[group[1].lower()]}",
+        ]
+
+    if re.search(r"\b(?:for each|consider only|group by|per group)\b", context, re.I):
+        return None
+    missing = re.fullmatch(rf"for how many [\w-]+ is the ({_NAME}) missing(?: or not recorded)?", question, re.I)
+    recorded = re.fullmatch(rf"how many [\w-]+ have an? recorded ({_NAME})", question, re.I)
+    if missing or recorded:
+        return {"measure": (missing or recorded)[1]}, [
+            "RESULT = df[measure].isna().sum()" if missing else "RESULT = df[measure].count()"
+        ]
+
+    count = re.fullmatch(r"how many (.+)", question, re.I)
+    ratio = re.fullmatch(r"what is its (\w+)(?: value)? over (.+)", question, re.I)
+    aggregate = re.fullmatch(
+        r"what is the (\w+) ([\w -]+?) (?:over|of) ((?:(?:all|the) )?[\w-]+(?: (?:with|whose|that) .+)?)",
+        question, re.I)
+    if count:
+        lines = _condition(count[1], fields)
+        if not lines:
+            return None
+        return fields, lines + ["RESULT = len(df)"]
+    if ratio and ratio[1].lower() in _AGG:
+        division = re.search(rf"\((?:the )?({_NAME}) divided by (?:the )?({_NAME})\)", context, re.I)
+        if not division:
+            return None
+        fields.update(measure=division[1], denominator=division[2])
+        expression = "(df[measure] / df[denominator])"
+    elif aggregate and aggregate[1].lower() in _AGG:
+        fields["measure"] = aggregate[2]
+        expression = "df[measure]"
+    else:
+        return None
+    lines = _condition(ratio[2] if ratio else aggregate[3], fields)
+    if lines is None:
+        return None
+    method = _AGG[(ratio or aggregate)[1].lower()]
+    return fields, lines + [f"RESULT = {expression}.{method}"]
+
+
+def _simple_table_request(objective, file_paths, csv_settings):
+    dictionary = next((Path(p) for p in file_paths if Path(p).name == "data_dictionary.csv"), None)
+    if not dictionary:
+        return None
+    data = {n: v for n, v in csv_settings.items() if n != dictionary.name}
+    if len(data) != 1 and (len(data) != 2 or not all("join_key" in v for v in data.values())):
+        return None
+    text = " ".join(objective.split())
+    questions = re.findall(r"(?:^|(?<=\. ))((?:what is|(?:for )?how many) [^?]+)\?", text, re.I)
+    if len(questions) != 1:
+        return None
+    context = text.replace(questions[0] + "?", "")
+    modifiers = re.sub(r"\b(?:consider only|difference between)\b", "", text, flags=re.I)
+    if re.search(r"\b(?:except|exclud\w+|restrict\w*|only|filter\w*|weighted|among|where|before|after|"
+                 r"between|during|since|ignore rows|omit)\b", modifiers, re.I):
+        return None
+    parsed = _parse(questions[0], context)
+    if not parsed:
+        return None
+    fields, lines = parsed
+    if len(data) == 2 and ("condition" not in fields or "belong to" not in questions[0].lower()):
+        return None
+    if any(re.search(r"\b(?:by|of the|and|or|before|after|with|whose)\b", v, re.I)
+           for v in fields.values()):
+        return None
+    columns = {}
+    with dictionary.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream, delimiter=csv_settings[dictionary.name]["sep"]):
+            filename, key = row["file"], row["column"]
+            if filename in data and key in data[filename]["na_values"]:
+                if key in columns:
+                    return None
+                columns[key] = (filename, row["description"])
+    if len(columns) != sum(len(s["na_values"]) for s in data.values()):
+        return None
+    decimals = re.search(r"\b(\d+) decimals?\b", text, re.I)
+    if decimals:
+        lines.append(f"RESULT = round(float(RESULT), {int(decimals[1])})")
+    return TableRequest(fields, columns, data, lines)
+
+
+# Table conditions, including date and category comparisons
+
+_NUMBER = {
+    "at least": ">=", "at most": "<=", "greater than": ">", "more than": ">",
+    "less than": "<", "below": "<", "above": ">", "equal to": "==",
+}
+_DATE_COMPARISONS = {"before": "<", "after": ">", "on or before": "<=", "on or after": ">=", "on": "=="}
+_SUBJECT = r"(?:(?:the |all )?[\w-]+ (?:that )?)?"
+_POSSESSION = _SUBJECT + r"(?:with|have|has|whose) (?:an? |the )?"
+_UNIT = r"(?: ?(?:(?:square|cubic|thousand|million) )?[a-z%²³€°£$/-]+(?: per [a-z²³]+)?)?"
+
+
+@dataclass(frozen=True)
+class Predicate:
+    label: str
+    keys: frozenset[str]
+    comparison: str
+    value: str | float | int
+    accessor: str = ""
+
+    def valid(self, key: str) -> bool:
+        return key in self.keys
+
+    def expression(self, role: str) -> str:
+        if not role.isidentifier():
+            raise ValueError("Invalid column role")
+        return f"(df[{role}]{self.accessor} {self.comparison} {self.value!r})"
+
+
+def coded_value(text: str, descriptions: dict[str, str]) -> tuple[str, str] | None:
+    """Match a complete value name and optional field suffix against codebooks."""
+    text = re.sub(r"^the ", "", text.strip().casefold())
+    found = []
+    for key, desc in descriptions.items():
+        book = re.fullmatch(r"(.+?),? coded \(([^()]+)\)", desc.strip(), re.I)
+        if not book:
+            continue
+        for item in book[2].split(","):
+            code, _, name = item.strip().partition(" ")
+            name = name.strip().casefold()
+            if not name or not code:
+                continue
+            suffix = text[len(name) + 1:]
+            if text == name or (text.startswith(name + " ") and
+                                re.search(rf"\b{re.escape(suffix)}\b", book[1], re.I)):
+                found.append((key, code))
+    return found[0] if len(found) == 1 else None
+
+
+def _date(text, descriptions, date_formats):
+    match = re.fullmatch(
+        r"([\w -]+?) "
+        r"(on or before|on or after|before|after|on|in|during) ([\w, -]+)", text, re.I)
+    if not match:
+        return None
+    label, op, when = match.groups()
+    label = re.sub("^" + _SUBJECT + r"(?:with|have|has|were|was) (?:an? |the )?", "", label, flags=re.I)
+    if re.search(r"\b(?:and|or|with|whose|before|after|in|since|from)\b", label, re.I):
+        return None
+    dates = {k: v for k, v in descriptions.items() if k in date_formats}
+    # "date" alone cannot establish that an installation date is a delivery date.
+    # Require evidence for the event even when only one date column exists.
+    terms = _column_words(re.sub(r"\bborn\b", "birth", label, flags=re.I)) - {"date", "year", "day"}
+    choices = _column_matches(" ".join(terms), dates) if terms else list(dates)
+    if len(choices) != 1:
+        return None
+    key, = choices
+    if op.lower() in ("in", "during"):
+        if re.fullmatch(r"\d{4}", when):
+            return Predicate(dates[key], frozenset({key}), "==", int(when), ".dt.year")
+        try:
+            value = datetime.strptime(when, "%B %Y").strftime("%Y-%m")
+        except ValueError:
+            return None
+        return Predicate(dates[key], frozenset({key}), "==", value, ".dt.strftime('%Y-%m')")
+    for fmt in ("%B %d, %Y", "%d %B %Y", "%Y-%m-%d"):
+        try:
+            day = datetime.strptime(when, fmt).date().isoformat()
+        except ValueError:
+            continue
+        return Predicate(dates[key], frozenset({key}), _DATE_COMPARISONS[op.lower()], day, ".dt.normalize()")
+    return None
+
+
+def parse_condition(text: str, descriptions: dict[str, str], date_formats: dict[str, str]) -> Predicate | None:
+    """Recognize a single date, codebook, named category or numeric restriction."""
+    text = " ".join(text.split())
+    if re.search(r"\b(?:not|except|without|excluding|never|unless)\b", text, re.I):
+        return None
+    date = _date(text, descriptions, date_formats)
+    if date:
+        return date
+    coded = re.fullmatch(_SUBJECT + r"(?:of|belong to|belongs to) (?:the )?([\w -]+)", text, re.I)
+    if coded and (value := coded_value(coded[1], descriptions)):
+        key, code = value
+        return Predicate(descriptions[key].split(",")[0], frozenset({key}), "==", code)
+
+    if re.search(r"\b(?:and|or|before|after|between|during|where|since|from|on)\b", text, re.I):
+        return None
+    numeric = re.fullmatch(
+        _POSSESSION + rf"([\w -]+?)(?: of| is)? (?:strictly )?({'|'.join(_NUMBER)}) "
+        r"(-?\d+(?:\.\d+)?)" + _UNIT, text, re.I)
+    category = re.fullmatch(_POSSESSION + r"""([\w -]+?) (?:is|of) ['"]([^'"]+)['"]""", text, re.I)
+    field = re.fullmatch(
+        _SUBJECT + r"""(?:have|has|with) ['"]([^'"]+)['"] in (?:the )?([\w -]+?) (?:field|column)""",
+        text, re.I)
+    if numeric and math.isfinite(float(numeric[3])):
+        label, comparison, value = numeric[1], _NUMBER[numeric[2].lower()], float(numeric[3])
+    elif category or field:
+        label, value = category.groups() if category else (field[2], field[1])
+        comparison = "=="
+    else:
+        return None
+    if not _column_words(label) or re.search(r"\b(?:with|whose|have|has|in|above|below)\b", label, re.I):
+        return None
+    columns = {k: v for k, v in descriptions.items() if k not in date_formats and not IDENTIFIER.search(v)}
+    keys = _column_matches(label, columns) or list(columns)
+    return Predicate(label, frozenset(keys), comparison, value) if keys else None
+
+
+def parse_filter(question: str, descriptions: dict[str, str], date_formats: dict[str, str]):
+    """Compile conditional proportions over complete cases, or a matching row count."""
+    question = question.strip().removesuffix("?")
+    count = re.fullmatch(r"how many (.+?)(?: are there)?", question, re.I)
+    if count:
+        event = parse_condition(count[1], descriptions, date_formats)
+        if event:
+            return {"event": event.label}, [f"RESULT = {event.expression('event')}.sum()"], {"event": event}
+        return None
+    ratio = re.fullmatch(
+        r"among (.+), what (percentage|fraction|proportion)(?: \(between 0 and 1\))? (.+)",
+        question, re.I)
+    if not ratio:
+        return None
+    population = parse_condition(ratio[1], descriptions, date_formats)
+    event = parse_condition(ratio[3], descriptions, date_formats)
+    if not population or not event:
+        return None
+    scale = 100 if ratio[2].lower() == "percentage" else 1
+    lines = [
+        "df = df.dropna(subset=[population, event])",
+        f"df = df[{population.expression('population')}]",
+        "if df.empty: raise ValueError('Undefined conditional proportion')",
+        f"RESULT = {event.expression('event')}.mean() * {scale}",
+    ]
+    return ({"population": population.label, "event": event.label}, lines,
+            {"population": population, "event": event})
+
+
+# Statistics, derived values and grouped summaries
+
+@dataclass
+class CheckedRequest(TableRequest):
+    allowed: dict[str, set[str]]
+
+    def program(self, reply):
+        keys = parse_columns(reply, self.columns, len(self.fields))
+        if keys is None:
+            return None
+        for role, key in zip(self.fields, keys):
+            if role in self.allowed and key not in self.allowed[role]:
+                return None
+        return super().program(reply)
+
+
+def _statistic(text):
+    """Return a pandas reducer and its input label. Ambiguous variance conventions abstain."""
+    percentile = re.fullmatch(
+        r"(\d+(?:\.\d+)?)(?:st|nd|rd|th) percentile of (?:the )?([\w -]+)"
+        r"(?: \(linear interpolation[^()]*\))?", text, re.I)
+    if percentile and 0 <= float(percentile[1]) <= 100 and not re.search(
+        r"\b(?:or|nearest|higher|lower|midpoint)\b", text, re.I
+    ):
+        return f"quantile({float(percentile[1])/100!r}, interpolation='linear')", percentile[2]
+    spread = re.fullmatch(
+        r"(?:(sample|population) )?(standard deviation|variance) of (?:the )?([\w -]+?)"
+        r"(?: \((sample|population)\b[^()]*\))?", text, re.I)
+    if spread and (spread[1] or spread[4]):
+        if spread[1] and spread[4] and spread[1].lower() != spread[4].lower():
+            return None
+        method = "var" if spread[2].lower() == "variance" else "std"
+        ddof = int((spread[1] or spread[4]).lower() == "sample")
+        divisor = re.search(r"\bdivid(?:ing|ed) by (.+?)\)", text, re.I)
+        if divisor:
+            explicit = re.sub(r"\s+", "", divisor[1]).replace("−", "-").lower()
+            if explicit != ("n-1" if ddof else "n"):
+                return None
+        return f"{method}(ddof={ddof})", spread[3]
+    word, _, label = text.partition(" ")
+    if word.lower() in _AGG and re.fullmatch(r"[\w -]+", label):
+        return _AGG[word.lower()], label
+    return None
+
+
+def _derived(context, descriptions, units, dates):
+    """Identify operands in a stated formula, or a denominator with an explicit unit."""
+    formula = re.search(
+        r"\((?:the )?([\w -]+?) (divided by|multiplied by|times|plus|minus) (?:the )?([\w -]+)\)",
+        context, re.I)
+    if formula:
+        op = {"divided by": "/", "multiplied by": "*", "times": "*", "plus": "+", "minus": "-"}
+        return {"measure": formula[1], "operand": formula[3]}, op[formula[2].lower()], {}
+    # Only use a per-unit denominator when one column is expressed in that unit.
+    rate = re.search(r"\bconsider (?:the )?([\w -]+?) per ([\w -]+?)\.", context, re.I)
+    if rate:
+        unit = rate[2].lower().split(" of ")[0].removesuffix("s")
+        candidates = [k for k, u in units.items() if u.lower().removesuffix("s") == unit]
+        if len(candidates) == 1:
+            key, = candidates
+            return {"measure": rate[1], "operand": descriptions[key]}, "/", {"operand": {key}}
+    interval = re.search(
+        r"\b(?:number of days|days elapsed) (?:between|from) (?:the )?([\w -]+?) (?:and|to) "
+        r"(?:the )?([\w -]+?)(?:\.|\))", context, re.I)
+    if interval and len(dates) >= 2:
+        return ({"measure": interval[2], "operand": interval[1]}, "days",
+                {"measure": set(dates), "operand": set(dates)})
+    return None
+
+
+def _where(population, fields, allowed, descriptions, dates):
+    if re.fullmatch(r"(?:(?:the|all) )?[\w-]+", population, re.I):
+        return []
+    pred = parse_condition(population, descriptions, dates)
+    if pred is None:
+        return None
+    fields["condition"] = pred.label
+    allowed["condition"] = {k for k in descriptions if pred.valid(k)}
+    return [f"df = df[{pred.expression('condition')}]"]
+
+
+def _aggregate(question, context, descriptions, dates, units):
+    if re.search(r"\b(?:for each|consider only|per group|rank the)\b", context, re.I):
+        return None
+    # Keep phrases such as 'number of items' together and never swallow a
+    # condition like 'of the north site' into a measure label.
+    parts = re.fullmatch(r"what is (?:the|its) (.+?) over ((?:all|the) .+)", question, re.I)
+    if not parts:
+        parts = re.fullmatch(r"what is (?:the|its) (.+?) of ((?:all|the) .+)", question, re.I)
+    if not parts:
+        return None
+    spec, population = parts.groups()
+    if question.lower().startswith("what is its "):
+        method = _AGG.get(spec.lower().removesuffix(" value"))
+        derived = _derived(context, descriptions, units, dates)
+        if not method or not derived:
+            return None
+        fields, op, allowed = derived
+        if op == "days":
+            expr = "(df[measure] - df[operand]).dt.days"
+        elif op == "/":
+            expr = "(df[measure] / df[operand].replace(0, float('nan')))"
+        elif op == "-" and dates:
+            expr = "(df[measure] - df[operand])"
+            if re.search(r"\b(?:in days|number of days|days elapsed)\b", context, re.I):
+                allowed = {"measure": set(dates), "operand": set(dates)}
+                expr += ".dt.days"
+        else:
+            expr = f"(df[measure] {op} df[operand])"
+    else:
+        stat = _statistic(spec)
+        if not stat:
+            return None
+        method, label = stat
+        fields, allowed = {"measure": label}, {}
+        expr = "df[measure]"
+    lines = _where(population, fields, allowed, descriptions, dates)
+    if lines is None:
+        return None
+    return fields, lines + [f"RESULT = {expr}.{method}"], allowed
+
+
+def _group(question, context, descriptions, dates, joined):
+    fields, allowed = {}, {}
+    rank = re.fullmatch(r"what is the rank of (?:the )?(.+)", question, re.I)
+    if rank and not joined:
+        order = re.search(
+            r"\brank the ([\w -]+?) values by the (.+?), from (highest|lowest) \(rank 1\) to "
+            r"(lowest|highest)\.", context, re.I)
+        if not order or order[3].lower() == order[4].lower():
+            return None
+        stat = _statistic(order[2])
+        group_label = order[1]
+        target = coded_value(rank[1], descriptions)
+        if not target:
+            return None
+        key, value = target
+        allowed["group"] = {key}
+        ascending = order[3].lower() == "lowest"
+        if re.search(r"\b(?:tie|ties|tied|dense|tie-break)\b", context, re.I):
+            return None
+        result = f"v.rank(method='min', ascending={ascending}).loc[{value!r}]"
+        group_key = "df[group]"
+    else:
+        outer = re.fullmatch(r"what is the (.+?)(?: of these values| value)", question, re.I)
+        if not outer or outer[1].lower() not in _GROUP:
+            return None
+        result = _GROUP[outer[1].lower()]
+        if joined:
+            by = re.search(r"\bgroup the [\w-]+ by the ([\w -]+?) of their [\w -]+? "
+                           r"and compute the ([\w -]+?) per group\.", context, re.I)
+            if not by or "consider only" in context.lower():
+                return None
+            stat, group_label = _statistic(by[2]), by[1]
+            # TableRequest treats 'condition' as the lookup column for a checked join.
+            group_key = "df[condition]"
+        else:
+            by = re.search(r"\bcompute the (.+?) for each (year of the )?([\w -]+?)\.", context, re.I)
+            if not by:
+                return None
+            stat, group_label = _statistic(by[1]), by[3]
+            if re.fullmatch(r"number of [\w-]+", by[1], re.I):
+                stat = ("size()", None)
+            group_key = "df[group].dt.year" if by[2] else "df[group]"
+            if by[2]:
+                allowed["group"] = set(dates)
+    if not stat:
+        return None
+    method, measure = stat
+    if measure:
+        fields["measure"] = measure
+    fields["condition" if joined else "group"] = group_label
+    clauses = re.findall(r"\bconsider only (.+?)\.(?: |$)", context, re.I)
+    if len(clauses) != len(re.findall(r"\bconsider only\b", context, re.I)) or len(clauses) > 1:
+        return None
+    lines = _where(clauses[0], fields, allowed, descriptions, dates) if clauses else []
+    if lines is None:
+        return None
+    series = "[measure]" if measure else ""
+    lines += [f"v = df.groupby({group_key}){series}.{method}", f"RESULT = {result}"]
+    return fields, lines, allowed
+
+
+def make_table_request(objective, file_paths, csv_settings):
+    text = " ".join(objective.split())
+    if re.search(r"\b(?:except|exclud\w+|weighted|restrict\w*|omit|ignore rows|filter\w*)\b", text, re.I):
+        return None
+    if re.search(r"\bonly\b", re.sub("consider only ", "", text, flags=re.I), re.I):
+        return None
+    if re.search(r"(?:^|[.!?] )(?:keep|retain|select|use|discard|remove|include)\b"
+                 r"(?! one copy)[^.!?]*\b(?:where|with|whose|in|from|before|after|that)\b", text, re.I):
+        return None
+    if not re.search(r"\b(?:divided by|multiplied by|minus|plus|times)\b", text, re.I):
+        basic = _simple_table_request(objective, file_paths, csv_settings)
+        if basic:
+            return basic
+    dictionary = next((Path(p) for p in file_paths if Path(p).name == "data_dictionary.csv"), None)
+    if not dictionary:
+        return None
+    data = {n: s for n, s in csv_settings.items() if n != dictionary.name}
+    joined = len(data) == 2 and all("join_key" in s for s in data.values())
+    if len(data) != 1 and not joined:
+        return None
+    questions = re.findall(r"(?:^|(?<=\. ))((?:among |what is |how many )[^?]+)\?", text, re.I)
+    if len(questions) != 1:
+        return None
+    context = text.replace(questions[0] + "?", "")
+    question = re.sub(r" \(in [^()]+\)$", "", questions[0], flags=re.I)
+    if questions[0].lower().endswith("(in days)"):
+        context += " in days"
+    columns, units = {}, {}
+    with dictionary.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream, delimiter=csv_settings[dictionary.name]["sep"]):
+            filename, key = row["file"], row["column"]
+            if filename in data and key in data[filename]["na_values"]:
+                if key in columns or not row["description"]:
+                    return None
+                columns[key] = (filename, row["description"])
+                units[key] = row.get("unit") or ""
+    if len(columns) != sum(len(s["na_values"]) for s in data.values()):
+        return None
+    descriptions = {k: d for k, (_, d) in columns.items()}
+    dates = {k: fmt for s in data.values() for k, fmt in s.get("date_formats", {}).items()}
+    parsed = _group(question, context, descriptions, dates, joined)
+    if not joined and not parsed and "consider only" not in context.lower():
+        pred = parse_filter(question, descriptions, dates)
+        if pred:
+            fields, lines, guards = pred
+            parsed = fields, lines, {role: {k for k in descriptions if guard.valid(k)}
+                                     for role, guard in guards.items()}
+        else:
+            parsed = _aggregate(question, context, descriptions, dates, units)
+    if not parsed:
+        return None
+    fields, lines, allowed = parsed
+    if not all(allowed.values()) or any(re.search(r"\b(?:and|or|whose|with|where)\b", label, re.I)
+                                        for label in fields.values()):
+        return None
+    decimals = re.search(r"\b(\d+) decimals?\b", text, re.I)
+    if decimals:
+        lines.append(f"RESULT = round(float(RESULT), {int(decimals[1])})")
+    return CheckedRequest(fields, columns, data, lines, allowed)
+
+
+# Regression with checked predictors and training filters
+
+@dataclass
+class FitRequest:
+    labels: list[str]
+    schema: dict[str, str]
+    lines: list[str]
+
+    @property
+    def messages(self):
+        return column_messages(self.labels, self.schema)
+
+    def program(self, reply: str) -> str | None:
+        """Only interpolate validated identifiers as Python string literals."""
+        features = parse_columns(reply, self.schema, len(self.labels))
+        if features is None:
+            return None
+        for label, key in zip(self.labels, features):
+            matches = _column_matches(label, self.schema)
+            if matches and key not in matches:
+                return None
+        return "\n".join([f"features = {features!r}", *self.lines])
+
+
+def _filter(frame, clause, columns):
+    """Recognize an entire condition or abstain, never silently drop one."""
+    if not clause:
+        return []
+    year = re.fullmatch(r"with (?:an? )?([\w ]*\byear\b[\w ]*) of (\d{4}) or (earlier|later)", clause, re.I)
+    category = re.fullmatch(r"""(?:whose|where) ([\w ]+) is ['"]([^'"]+)['"]""", clause, re.I)
+    if year:
+        matches = _column_matches(year[1], {k: v for k, v in columns.items() if "year" in _column_words(v)})
+        op = "<=" if year[3].lower() == "earlier" else ">="
+        value = int(year[2])
+    elif category:
+        matches = _column_matches(category[1], columns)
+        op, value = "==", category[2]
+    else:
+        return None
+    if len(matches) != 1:
+        return None
+    return [f"{frame} = {frame}[{frame}[{matches[0]!r}] {op} {value!r}]"]
+
+
+def _answer(question, labels, columns, logistic):
+    """Return fixed operations for supported statistics and test predictions."""
+    coef = re.fullmatch(r"what is the coefficient of (.+?)(?: \(.*\))?", question, re.I)
+    if coef:
+        indices = [i for i, label in enumerate(labels) if _column_words(label) == _column_words(coef[1])]
+        if len(indices) == 1:
+            return [f"RESULT = model.coef_.ravel()[{indices[0]}]"]
+        return None
+    if re.fullmatch(r"what is the intercept(?: of the (?:fitted )?model)?", question, re.I):
+        return ["RESULT = model.intercept_[0]" if logistic else "RESULT = model.intercept_"]
+    score = r"what is the (?:R²|R\^?2) (?:of the fit )?on the training (?:rows|data)(?: it used)?"
+    if not logistic and re.fullmatch(score, question, re.I):
+        return ["RESULT = model.score(train[features], y)"]
+
+    if logistic and "probability" not in question.lower():
+        return None
+    lines = ["test = tables['test.csv']"]
+    single = re.fullmatch(
+        r"what is the predicted .+? for [\w ]+ (\d+) (?:of|in|from) test\.csv", question, re.I)
+    mean = re.fullmatch(
+        r"what is the (?:mean|average) predicted .+? (?:over|for) .*?test\.csv(.*)", question, re.I)
+    count = re.fullmatch(
+        r"how many [\w ]+ test\.csv(.*?) have a predicted probability .*? at least (\d+(?:\.\d+)?)",
+        question, re.I)
+    if single:
+        ids = [k for k, desc in columns.items() if IDENTIFIER.search(desc)]
+        if len(ids) != 1:
+            return None
+        lines += [f"test = test[test[{ids[0]!r}] == {int(single[1])}]",
+                  "if len(test) != 1: raise ValueError('Ambiguous test row')"]
+        expression = "prediction[0]"
+    elif mean or (logistic and count and 0 <= float(count[2]) <= 1):
+        conditions = _filter("test", (mean or count)[1].strip(), columns)
+        if conditions is None:
+            return None
+        lines.extend(conditions)
+        expression = "prediction.mean()" if mean else f"(prediction >= {float(count[2])!r}).sum()"
+    else:
+        return None
+    prediction = ("model.predict_proba(test[features])[:, 1]" if logistic
+                  else "model.predict(test[features])")
+    return [*lines, f"prediction = {prediction}", f"RESULT = {expression}"]
+
+
+def make_fit_request(objective: str, file_paths: list[str], csv_settings: dict) -> FitRequest | None:
+    """Require a single train-only target and ordinary regression with intercept."""
+    paths = {Path(p).name: Path(p) for p in file_paths}
+    if not {"train.csv", "test.csv", "data_dictionary.csv"} <= paths.keys() & csv_settings.keys():
+        return None
+    text = " ".join(objective.split())
+    fit = re.search(
+        r"\bfit (?:an? )?(?:(?:ordinary )?least[- ]squares |OLS )?"
+        r"(linear|logistic) regression ([^.;?]+?) on ([^.;?]+?),? using [\w ]*train\.csv([^.;?]*)",
+        text, re.I,
+    )
+    questions = re.findall(r"\b((?:what is|how many) [^?]+)\?", text, re.I)
+    if not fit or len(questions) != 1:
+        return None
+    logistic = fit[1].lower() == "logistic"
+    options = r"without regulari[zs]ation,? " if logistic else ""
+    outcome = re.fullmatch(options + r"with an intercept,? of (.+)", fit[2], re.I)
+    action = r"(?:use|include|consider|train|keep|retain|fit)"
+    if not outcome or re.search(
+        rf"\b(?:only {action}|{action} only|restrict\w*|except|exclud\w+|filter\w*|discard|omit)\b",
+        text, re.I,
+    ):
+        return None
+    labels = re.split(r",\s*(?:and )?| and ", re.sub(r"^the ", "", fit[3], flags=re.I), flags=re.I)
+    train = csv_settings["train.csv"]["na_values"].keys()
+    test = csv_settings["test.csv"]["na_values"].keys()
+    if len(train - test) != 1:
+        return None
+    target, = train - test
+    with paths["data_dictionary.csv"].open(encoding="utf-8-sig", newline="") as file:
+        rows = csv.DictReader(file, delimiter=csv_settings["data_dictionary.csv"]["sep"])
+        schema = {r.get("column"): r.get("description") for r in rows
+                  if r.get("file") == "train.csv" and r.get("column") in train}
+    if not train <= schema.keys() or not all(schema.values()):
+        return None
+    columns = {key: schema[key] for key in train if key in test}
+    # A missing test column alone is insufficient if the objective names a shared field.
+    requested = _column_words(outcome[1].split("(")[0])
+    if requested and any(requested == _column_words(desc) for desc in columns.values()):
+        return None
+    forbidden = re.findall(r"""do not use the column described as ['"]([^'"]+)['"]""", text, re.I)
+    if re.search(r"\bdo not use\b", text, re.I) and not forbidden:
+        return None
+    for desc in forbidden:
+        matches = [k for k, v in columns.items() if v.lower() == desc.lower()]
+        if len(matches) != 1:
+            return None
+        del columns[matches[0]]
+    conditions = _filter("train", fit[4].strip(), columns)
+    answer = _answer(questions[0], labels, columns, logistic)
+    if conditions is None or answer is None:
+        return None
+    lines = [
+        "from sklearn.linear_model import LinearRegression, LogisticRegression",
+        f"train = tables['train.csv'].dropna(subset=features + [{target!r}])",
+        *conditions,
+        f"y = train[{target!r}]",
+    ]
+    if logistic:
+        mapping = re.findall(r"\b([A-Za-z]+)\s*=\s*([01])\b", fit[2])
+        if mapping and len(mapping) == 2 and {n for _, n in mapping} == {"0", "1"}:
+            encoding = {k: int(v) for k, v in mapping}
+            lines.append(f"y = y.map({encoding!r})")
+        elif not re.search(r"\(1\) versus [^()]+ \(0\)", fit[2], re.I):
+            return None
+        lines += [
+            "if set(y) != {0, 1}: raise ValueError('Unexpected class labels')",
+            "model = LogisticRegression(penalty=None, max_iter=1500, tol=1e-9)",
+        ]
+    else:
+        lines.append("model = LinearRegression()")
+    lines.extend(["model.fit(train[features], y)", *answer])
+    decimals = re.search(r"\b(\d+) decimals?\b", text, re.I)
+    if decimals:
+        lines.append(f"RESULT = round(float(RESULT), {int(decimals[1])})")
+    candidates = {key: desc for key, desc in columns.items() if not IDENTIFIER.search(desc)}
+    return FitRequest(labels, candidates, lines) if len(candidates) >= len(labels) else None
+
+
+# Shorter fallback prompt for tables with a known layout
+
+def ready_frame(question, files, settings):
+    """Expose the actual physical keys and prepared dates. Refuse uncertain joins."""
+    dictionary = next((Path(p) for p in files if Path(p).name == "data_dictionary.csv"), None)
+    if not dictionary:
+        return None
+    data = {n: v for n, v in settings.items() if n != dictionary.name}
+    lines = ["import pandas as pd", "import numpy as np"]
+    if len(data) == 1:
+        name, = data
+        lines.append(f"df = tables[{name!r}]")
+    elif len(data) == 2 and all("join_key" in v for v in data.values()):
+        left, right = data
+        if data[left]["na_values"].keys() & data[right]["na_values"].keys():
+            return None
+        a, b = [v["join_key"]["column"] for v in data.values()]
+        lines.append(f"df = tables[{left!r}].merge(tables[{right!r}], left_on={a!r}, right_on={b!r})")
+    else:
+        return None
+    schema = []
+    with dictionary.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream, delimiter=settings[dictionary.name]["sep"]):
+            name, key = row["file"], row["column"]
+            if name in data and key in data[name]["na_values"]:
+                is_date = key in data[name].get("date_formats", {})
+                unit = row.get("unit")
+                note = " [datetime, use .dt]" if is_date else f" [{unit}]" if unit else ""
+                schema.append(f"df[{key!r}] = {row['description']}{note}")
+    if not schema:
+        return None
+    # Strip standalone file-format statements handled by the shared loader.
+    skip = re.compile(
+        r"(?:missing values are (?:written|left empty)|dates (?:in |are )|"
+        r"[^.]+\.csv uses |in [^.]+\.csv, columns are separated |"
+        r"some [\w -]+ appear twice in |[^.]+\.csv contains duplicated? rows|"
+        r"the [\w -]+ values carry their unit|you are given .+with a data dictionary\.|"
+        r"[^.]+\.csv lists .+data_dictionary\.csv describes its columns\.|"
+        r"the attached files describe [^.]+\.$)", re.I)
+    parts = re.split(r"(?<=[.!?])\s+", question)
+    query = " ".join(s for s in parts if "?" in s or not skip.match(s))
+    prompt = [
+        {"role": "system", "content": (
+            "Write concise pandas code for the question. Return only executable Python. "
+            "The complete cleaned data is already in df. pandas as pd and numpy as np are ready. "
+            "Use the given column names exactly. Never load a file, redefine df with sample data, "
+            "or invent columns. Missing values are NaN, numbers have units stripped, percentages "
+            "are in points. Drop missing values only from columns needed for the computation. "
+            "Apply the row filters before computing statistics. End with RESULT = one numeric scalar."
+        )},
+        {"role": "user", "content": (
+            "Columns of df" + (" (already joined)" if len(data) == 2 else "") + "\n"
+            + "\n".join(schema) + "\n\nQuestion\n" + query + "\n\nUse at most 8 lines. Code only."
+        )},
+    ]
+    return prompt, "\n".join(lines) + "\n"
 
 
 # Routing and agent entry point (agent.py)
@@ -1356,9 +2389,14 @@ class Agent:
         if not conversations or generation_time <= 0:
             return answers
 
-        # Generate programs for the remaining tasks in one batch.
+        # CSV planning and fallback generation share the original execution deadline.
         try:
-            replies = self.generate_programs(conversations, max_time=generation_time)
+            if csv_settings_by_index and generation_time >= 3:
+                replies = self._generate_with_csv(
+                    tasks, task_indices, conversations, csv_settings_by_index, clock
+                )
+            else:
+                replies = self.generate_programs(conversations, max_time=generation_time)
         except Exception:
             return answers
 
@@ -1434,6 +2472,92 @@ class Agent:
             workers.shutdown(wait=False, cancel_futures=True)
 
         return answers
+
+    def _generate_with_csv(self, tasks, indices, conversations, settings, clock):
+        """Share a short column-selection call and the original generation budget."""
+        programs = {}
+        requests = []
+        table_indices = set()
+        for index in indices:
+            if index not in settings or clock.left() - EXECUTION_RESERVE_S < 3:
+                continue
+            task = tasks[index]
+            text, files = task["objective"], task["files"]
+            route = _route_task(text, files)
+            if route == "table":
+                table_indices.add(index)
+            build = make_fit_request if route == "fit" else make_table_request
+            try:
+                request = build(text, files, settings[index])
+                if request:
+                    messages = request.messages
+                    requests.append((index, route, request, messages))
+                    if self.log_model_io:
+                        self.last_batch_log[index]["plan_messages"] = messages
+            except Exception as error:
+                if self.log_model_io:
+                    self.last_batch_log[index]["plan_error"] = str(error)
+
+        remaining = clock.left() - EXECUTION_RESERVE_S
+        if requests and remaining > 2:
+            try:
+                mappings = self.llm.chat(
+                    [messages for _, _, _, messages in requests],
+                    max_new_tokens=80, temperature=0.0, thinking=False,
+                    batch_size=LLM_BATCH_SIZE, max_time=min(6.0, remaining / 3),
+                )
+            except Exception as error:
+                mappings = []
+                if self.log_model_io:
+                    for index, _, _, _ in requests:
+                        self.last_batch_log[index]["plan_error"] = str(error)
+
+            for (index, route, request, _), reply in zip(requests, mappings or []):
+                if self.log_model_io:
+                    self.last_batch_log[index]["plan_reply"] = reply
+                try:
+                    code = request.program(reply)
+                    if code:
+                        programs[index] = code
+                        if self.log_model_io:
+                            self.last_batch_log[index]["plan"] = route
+                except Exception as error:
+                    if self.log_model_io:
+                        self.last_batch_log[index]["plan_error"] = str(error)
+
+        # Keep the original conversations for retries, even when using a shorter prompt.
+        pending = []
+        for index, messages in zip(indices, conversations):
+            if index in programs:
+                continue
+            prefix = ""
+            if index in table_indices and clock.left() - EXECUTION_RESERVE_S >= 3:
+                task = tasks[index]
+                try:
+                    view = ready_frame(task["objective"], task["files"], settings[index])
+                    if view:
+                        messages, prefix = view
+                        if self.log_model_io:
+                            self.last_batch_log[index]["compact_messages"] = messages
+                except (OSError, KeyError, ValueError, TypeError, csv.Error):
+                    pass
+            pending.append((index, messages, prefix))
+
+        remaining = clock.left() - EXECUTION_RESERVE_S
+        if pending and remaining > 0:
+            try:
+                replies = self.generate_programs([messages for _, messages, _ in pending], max_time=remaining)
+            except Exception as error:
+                # A failed fallback must leave completed programs intact.
+                replies = []
+                if self.log_model_io:
+                    for index, _, _ in pending:
+                        self.last_batch_log[index]["generation_error"] = str(error)
+            for (index, _, prefix), reply in zip(pending, replies or []):
+                if isinstance(reply, str) and reply.strip():
+                    programs[index] = prefix + _recover_code(reply) if prefix else reply
+
+        return [programs.get(index, "") for index in indices]
 
     def generate_programs(
         self,
