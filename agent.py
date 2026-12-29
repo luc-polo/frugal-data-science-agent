@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from concurrent.futures import ThreadPoolExecutor, wait
 
 from agent_core.calculation_rules import solve_rule
@@ -21,6 +22,7 @@ from agent_core.config import (
 from agent_core.executor import _recover_code, execute_program
 from agent_core.profiler import build_data_card
 from agent_core.prompts import build_prompt, build_retry_prompt
+from agent_core.table_planning import make_table_request, ready_frame
 from agent_core.validation import validate_result
 from dsh import Clock, load_llm
 
@@ -64,6 +66,7 @@ class Agent:
     """Coordinate model generation and the deterministic pipeline."""
 
     retry_limit = MAX_RETRIES_PER_BATCH
+    plan_tables = True
 
     def __init__(self, log_model_io: bool = False):
         self.log_model_io = log_model_io
@@ -84,7 +87,8 @@ class Agent:
         conversations = []
         task_indices = []
         csv_settings_by_index = {}
- 
+        table_settings = {}
+
         # Build the prompts and all the input data we will feed the LLM with
         for index, task in enumerate(tasks):
             if clock.left() <= EXECUTION_RESERVE_S:
@@ -114,6 +118,8 @@ class Agent:
 
             conversations.append(conversation)
             task_indices.append(index)
+            if route == "table" and self.plan_tables:
+                table_settings[index] = csv_settings_by_index[index]
             if self.log_model_io:
                 self.last_batch_log[index]["messages"] = conversation
 
@@ -122,12 +128,17 @@ class Agent:
         if not conversations or generation_time <= 0:
             return answers
 
-        # Generate programs for the remaining tasks in one batch.
+        # Only table questions use column planning. All tasks share the batch clock.
         try:
-            replies = self.generate_programs(conversations, max_time=generation_time)
+            if table_settings and generation_time >= 3:
+                replies = self._generate_with_tables(
+                    tasks, task_indices, conversations, table_settings, clock
+                )
+            else:
+                replies = self.generate_programs(conversations, max_time=generation_time)
         except Exception:
             return answers
-        
+
         if self.log_model_io:
             for index, reply in zip(task_indices, replies):
                 self.last_batch_log[index]["reply"] = reply
@@ -200,6 +211,86 @@ class Agent:
             workers.shutdown(wait=False, cancel_futures=True)
 
         return answers
+
+    def _generate_with_tables(self, tasks, indices, conversations, table_settings, clock):
+        """Plan table operations and keep the original prompts for fitting and calculations."""
+        programs = {}
+        requests = []
+        for index, settings in table_settings.items():
+            if clock.left() - EXECUTION_RESERVE_S < 3:
+                break
+            task = tasks[index]
+            try:
+                request = make_table_request(task["objective"], task["files"], settings)
+                if request:
+                    messages = request.messages
+                    requests.append((index, request, messages))
+                    if self.log_model_io:
+                        self.last_batch_log[index]["plan_messages"] = messages
+            except Exception as error:
+                if self.log_model_io:
+                    self.last_batch_log[index]["plan_error"] = str(error)
+
+        remaining = clock.left() - EXECUTION_RESERVE_S
+        if requests and remaining > 2:
+            try:
+                mappings = self.llm.chat(
+                    [messages for _, _, messages in requests],
+                    max_new_tokens=80, temperature=0.0, thinking=False,
+                    batch_size=LLM_BATCH_SIZE, max_time=min(6.0, remaining / 3),
+                )
+            except Exception as error:
+                mappings = []
+                if self.log_model_io:
+                    for index, _, _ in requests:
+                        self.last_batch_log[index]["plan_error"] = str(error)
+
+            for (index, request, _), reply in zip(requests, mappings or []):
+                if self.log_model_io:
+                    self.last_batch_log[index]["plan_reply"] = reply
+                try:
+                    code = request.program(reply)
+                    if code:
+                        programs[index] = code
+                        if self.log_model_io:
+                            self.last_batch_log[index]["plan"] = "table"
+                except Exception as error:
+                    if self.log_model_io:
+                        self.last_batch_log[index]["plan_error"] = str(error)
+
+        # Keep the original conversations for retries, even when using a shorter prompt.
+        pending = []
+        for index, messages in zip(indices, conversations):
+            if index in programs:
+                continue
+            prefix = ""
+            if index in table_settings and clock.left() - EXECUTION_RESERVE_S >= 3:
+                task = tasks[index]
+                try:
+                    view = ready_frame(task["objective"], task["files"], table_settings[index])
+                    if view:
+                        messages, prefix = view
+                        if self.log_model_io:
+                            self.last_batch_log[index]["compact_messages"] = messages
+                except (OSError, KeyError, ValueError, TypeError, csv.Error):
+                    pass
+            pending.append((index, messages, prefix))
+
+        remaining = clock.left() - EXECUTION_RESERVE_S
+        if pending and remaining > 0:
+            try:
+                replies = self.generate_programs([messages for _, messages, _ in pending], max_time=remaining)
+            except Exception as error:
+                # A failed fallback must leave completed programs intact.
+                replies = []
+                if self.log_model_io:
+                    for index, _, _ in pending:
+                        self.last_batch_log[index]["generation_error"] = str(error)
+            for (index, _, prefix), reply in zip(pending, replies or []):
+                if isinstance(reply, str) and reply.strip():
+                    programs[index] = prefix + _recover_code(reply) if prefix else reply
+
+        return [programs.get(index, "") for index in indices]
 
     def generate_programs(
         self,

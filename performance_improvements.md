@@ -75,3 +75,19 @@ We froze the code and ran the 12 calculation tasks from the existing experiment 
 | **Combined** | **12** | **11 (91.7%)** |
 
 The combined score matched the earlier 11/12 from mixed batches. The rules covered 58.3% of validation calculations. They solved two arithmetic questions, two statistics questions and one each on percentages, integers and dates. None of the four new rule families matched a validation question. One model task returned the default zero. The two calculation-only batches took 29.57 s and 5.53 s on the Mac GPU, excluding model loading.
+
+## Second batch of new features
+
+
+| Cumulative configuration | Calculations | Tables | Regression | Correct answers | Mean batch time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First batch of features | 11/12 | 12/17 (70.6%) | 1/7 | 24/36 (66.7%) | 24.11 s |
+| + Table operations and shorter prompts | 11/12 | **15/17 (88.2%)** | 1/7 | **27/36 (75.0%)** | 23.37 s |
+
+7. **Table operations and column selection.** The [table planner](agent_core/table_planning.py) recognises the operation in the question (using 50 regex) and asks Qwen to select the corresponding columns from the data dictionary. Python checks the column names and builds, in a determinisic way, the pandas program. 
+
+8. **Shorter prompts for the remaining tables.** When the planner cannot recognise the operation or validate Qwen’s column selection, [`ready_frame()`](agent_core/table_planning.py) checks whether the data can be presented as a single DataFrame called `df`. If so, we give Qwen the question and a short list of columns from the data dictionary, such as `df['P'] = Power output [MW]`. We omit the sample rows and remove recognised formatting instructions that our CSV helpers already handle. If we cannot prepare a single DataFrame, we keep the original prompt with the full data card.
+
+   The shorter prompt asks Qwen to write only the calculation using `df`. When the program runs, [`read_table()`](agent_core/csv_helpers.py) loads and cleans each CSV. The agent’s code then assigns one table to `df` or joins two tables using the keys identified by the profiler. Qwen’s code runs last. The agent solved 5 of the 7 remaining validation questions with the shorter prompt, up from 3 with the original prompt.
+
+

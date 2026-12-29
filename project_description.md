@@ -4,7 +4,7 @@ The project is organised as a pipeline. `agent.py` coordinates `agent_core`; `ds
 
 ## Block 0 — Orchestration
 
-`Agent.solve(tasks)` first tries to answer recognised calculations directly. For the remaining tasks, it builds prompts, calls the model in a batch, runs the generated Python programs, and validates their results. If time permits, it asks the model to correct up to three failed programs once.
+`Agent.solve(tasks)` first tries to answer recognised calculations directly. It then builds prompts and checks which table questions it can solve with a predefined pandas operation. The model selects columns for those questions and writes Python for the remaining tasks. The agent runs the programs and validates their results. If time permits, it asks the model to correct up to three failed programs once.
 
 It keeps a safety margin within the 40-second limit and reserves time for execution. It returns one numeric answer per task in the original order, with `0.0` for failed or unfinished tasks.
 
@@ -61,12 +61,24 @@ It returns two message dictionaries ready for `dsh.LLM.chat()`.
 
 ## Block 4 — LLM generation
 
-`generate_programs(conversations, max_time)` sends the prepared conversations to `dsh.LLM.chat()`.
+`generate_programs(conversations, max_time)` sends the conversations that still need Python code to `dsh.LLM.chat()`.
 
 - We load the model selected in `config.py` once, when `Agent` is created.
 - We generate replies in batches at temperature zero, with a configured token limit per reply and a shared time budget for the model call.
 
 The function returns one reply per conversation in the original order. These replies provide the code for the executor.
+
+### Block 4.1 — Table operations and column selection
+
+Only tasks routed to `table` enter this step. Calculations and regression tasks keep their original prompts.
+
+1. **Identify the operation.** [`make_table_request()`](agent_core/table_planning.py) uses regular expressions to recognise filters, grouped summaries, joins, statistics and derived values. For example, “What is the 75th percentile of the power output over all turbines?” gives the operation `quantile(0.75)` and the field “power output”.
+2. **Select the columns.** One extra model call groups the recognised questions in the batch. For each question, Qwen receives the requested fields and the column names with their descriptions. It returns an ordered JSON list such as `["P"]`. The planner checks the number of columns, their names and their suitability for the operation before building the pandas program. The call allows up to 80 new tokens per reply and uses the same generation budget as Block 4.
+3. **Handle other questions.** If the operation is unsupported or the column selection fails, [`ready_frame()`](agent_core/table_planning.py) prepares a shorter prompt showing how to access the columns in `df`. The agent adds the code that creates `df` from a single table or a join checked by the profiler. If it cannot prepare this DataFrame, it uses the full prompt from Block 3.
+
+Both paths use the same executor and numeric validator. A retry includes the original data card and the complete failed program, including any code that prepared `df`.
+
+With `--model-log`, `plan_messages` and `plan_reply` record the column selection. The log records `plan="table"` when the planner builds the program and `compact_messages` when the shorter prompt is used. In both cases, `reply` contains the program sent to the executor.
 
 ## Block 5 — Executor
 
@@ -121,4 +133,4 @@ With `--model-log`, the original messages and reply stay in the log alongside `r
 
 `evaluate_dev.py` shuffles `dev.json` with a fixed seed and splits it into 80% tuning and 20% holdout, keeping a similar mix of `calc`, `table`, and `fit` tasks.
 
-The evaluator checks answers against their tolerances and reports accuracy by task type, failed task IDs, model load time, and batch times. With `--model-log`, it saves the prompts and raw model replies in one timestamped JSON file.
+The evaluator checks answers against their tolerances and reports accuracy by task type, failed task IDs, model load time, and batch times. With `--model-log`, it saves the prompts, replies and results in one timestamped JSON file.
